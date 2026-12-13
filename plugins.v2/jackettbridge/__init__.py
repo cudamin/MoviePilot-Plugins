@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import copy
+import hashlib
 import re
 import threading
 import time
@@ -7,6 +8,7 @@ import traceback
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, quote_plus, urlparse
 
@@ -48,7 +50,7 @@ class JackettBridge(_PluginBase):
     # 插件图标
     plugin_icon = "Jackett_A.png"
     # 插件版本
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.4"
     # 插件标签
     plugin_label = "站点"
     # 插件作者
@@ -80,12 +82,25 @@ class JackettBridge(_PluginBase):
     _selected_indexers: List[str] = []
     _indexer_catalog: List[Dict[str, str]] = []
     _indexers: List[Dict[str, Any]] = []
-    _sync_lock = threading.Lock()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._state_lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._sync_stop_event = threading.Event()
+        self._sync_thread: Optional[threading.Thread] = None
 
     def init_plugin(self, config: dict = None) -> None:
         """
         根据插件配置初始化运行状态，并在需要时后台同步索引器。
         """
+        self.stop_service()
+        with self._state_lock:
+            self.__configure(config)
+
+    def __configure(self, config: Optional[dict]) -> None:
+        self._sync_stop_event = threading.Event()
+        self._sync_thread = None
         self.sites_helper = SitesHelper()
         self._enabled = False
         self._onlyonce = False
@@ -123,23 +138,26 @@ class JackettBridge(_PluginBase):
             config.get("selected_indexers") if "selected_indexers" in config
             else saved_config.get("selected_indexers")
         )
-        self._indexer_catalog = self.__normalize_catalog(
-            config.get("indexer_catalog")
-        ) or self.__normalize_catalog(saved_config.get("indexer_catalog"))
+        # 同步结果独立于用户表单。新目录即使为空也优先于旧版配置里的快照。
+        catalog = self.get_data("indexer_catalog")
+        if not isinstance(catalog, list):
+            catalog = config.get("indexer_catalog") or saved_config.get("indexer_catalog")
+        self._indexer_catalog = self.__normalize_catalog(catalog)
+        self._indexers = self.__apply_selection(self._indexers)
 
         if self._onlyonce:
             self._onlyonce = False
-            self.__update_config()
+            # 宿主先保存再初始化，只复位一次性开关，不把运行时默认值写回表单。
+            if not saved_config or saved_config.get("onlyonce"):
+                self.update_config({**(saved_config or config), "onlyonce": False})
             logger.info(f"【{self.plugin_name}】立即同步索引器")
             self.__start_sync_thread()
             return
 
-        if self._enabled and self._host and self._api_key and not self._indexers:
-            logger.info(f"【{self.plugin_name}】后台异步同步索引器，避免阻塞插件加载")
-            self.__start_sync_thread()
-        elif self._enabled and self._indexers:
-            # 使用本地快照先把虚拟站点注册回来
-            self.__start_sync_thread(restore_only=True)
+        if self.get_state():
+            # 老版本快照没有签名，升级或切换连接、选择范围后都必须重新获取目录。
+            restore = bool(self._indexers) and self.get_data("sync_signature") == self.__sync_signature()
+            self.__start_sync_thread(restore_only=restore)
 
     def get_state(self) -> bool:
         """
@@ -169,7 +187,8 @@ class JackettBridge(_PluginBase):
             "id": "JackettBridgeSyncIndexers",
             "name": "Jackett 索引器同步",
             "trigger": trigger,
-            "func": self.sync_indexers,
+            # 调度器取出回调后仍可能发生重配，绑定注册时的取消信号。
+            "func": partial(self.sync_indexers, _stop_event=self._sync_stop_event),
             "kwargs": {}
         }]
 
@@ -210,10 +229,12 @@ class JackettBridge(_PluginBase):
         ]
 
     def stop_service(self) -> None:
-        """
-        停止插件后台服务并释放资源。
-        """
-        return None
+        """取消当前代次。等待超时后，旧请求也无法发布结果。"""
+        with self._state_lock:
+            self._sync_stop_event.set()
+            thread = self._sync_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5)
 
     # ------------------------------------------------------------------ 配置
 
@@ -279,72 +300,78 @@ class JackettBridge(_PluginBase):
                 catalog.append({"title": title, "value": indexer_id})
         return catalog
 
-    def __update_config(self) -> None:
+    def __sync_signature(self) -> Dict[str, Any]:
         """
-        持久化当前插件配置。
+        生成影响虚拟站点注册结果的配置签名，供重启时判断能否只恢复快照。
         """
-        self.update_config({
-            "enabled": self._enabled,
-            "onlyonce": self._onlyonce,
+        return {
+            "plugin_version": self.plugin_version,
             "host": self._host,
-            "api_key": self._api_key,
-            "password": self._password,
-            "cron": self._cron,
-            "search_timeout": self._search_timeout,
+            "api_key_hash": hashlib.sha256(self._api_key.encode("utf-8")).hexdigest(),
+            "selected_indexers": sorted(self._selected_indexers),
             "result_num": self._result_num,
-            "selected_indexers": self._selected_indexers,
-            "indexer_catalog": self._indexer_catalog,
-        })
+        }
 
     # ------------------------------------------------------------------ 同步
 
     def __start_sync_thread(self, restore_only: bool = False) -> None:
-        """
-        在后台线程中同步索引器，避免阻塞插件加载。
-        """
-        threading.Thread(
-            target=self.sync_indexers,
-            kwargs={"restore_only": restore_only},
-            daemon=True,
-            name="JackettBridgeSyncIndexers",
-        ).start()
+        """创建线程时绑定取消信号，尚未调度的旧任务也能被取消。"""
+        with self._state_lock:
+            if self._sync_stop_event.is_set() or (self._sync_thread and self._sync_thread.is_alive()):
+                return
+            self._sync_thread = threading.Thread(
+                target=self.sync_indexers,
+                kwargs={"restore_only": restore_only, "_stop_event": self._sync_stop_event},
+                daemon=True,
+                name="JackettBridgeSyncIndexers",
+            )
+            self._sync_thread.start()
 
-    def sync_indexers(self, restore_only: bool = False) -> None:
-        """
-        同步 Jackett 索引器到 MoviePilot 站点体系。
-
-        :param restore_only: 仅使用本地快照恢复虚拟站点，不请求 Jackett
-        """
-        if not self._sync_lock.acquire(blocking=False):
-            logger.info(f"【{self.plugin_name}】已有同步任务在执行，跳过本次同步")
-            return
+    def sync_indexers(self, restore_only: bool = False,
+                      _stop_event: Optional[threading.Event] = None) -> None:
+        """在配置副本上请求目录，仅允许当前代次发布站点与快照。"""
+        with self._state_lock:
+            event = _stop_event if _stop_event is not None else self._sync_stop_event
+            if event.is_set() or event is not self._sync_stop_event:
+                return
+            request = copy.copy(self)
+            request._selected_indexers = list(self._selected_indexers)
+            sync_lock = self._sync_lock
+            if not sync_lock.acquire(blocking=False):
+                logger.info(f"【{self.plugin_name}】已有同步任务在执行，跳过本次同步")
+                return
         try:
             if not restore_only:
-                if not self._host or not self._api_key:
+                if not request._host or not request._api_key:
                     logger.warn(f"【{self.plugin_name}】未配置 Jackett 地址或 API Key，无法同步")
                     return
-                indexers = self.get_indexers()
+                indexers = request.get_indexers()
                 if indexers is None:
                     logger.warn(f"【{self.plugin_name}】获取索引器失败，保留上次同步结果")
                     return
-                self._indexers = indexers
-                self.save_data("indexers", indexers)
-                self.save_data("last_sync", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-                self.__update_config()
 
-            if not self._indexers:
-                logger.info(f"【{self.plugin_name}】没有可用索引器")
-
-            registered, updated = self.__sync_helper_indexers()
-            self.__sync_site_records()
-            logger.info(
-                f"【{self.plugin_name}】同步完成：索引器 {len(self._indexers)} 个，"
-                f"新注册 {registered} 个、更新 {updated} 个"
-            )
+            with self._state_lock:
+                if event.is_set() or event is not self._sync_stop_event:
+                    return
+                if not restore_only:
+                    self._indexers = indexers
+                    self._indexer_catalog = request._indexer_catalog
+                    self._indexers_authoritative = request._indexers_authoritative
+                registered, updated = self.__sync_helper_indexers()
+                self.__sync_site_records()
+                if not restore_only:
+                    self.save_data("indexers", self._indexers)
+                    self.save_data("indexer_catalog", self._indexer_catalog)
+                    self.save_data("last_sync", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                    self.save_data("sync_signature", self.__sync_signature())
+                logger.info(
+                    f"【{self.plugin_name}】同步完成：索引器 {len(self._indexers)} 个，"
+                    f"新注册 {registered} 个、更新 {updated} 个"
+                )
         except Exception as e:
             logger.error(f"【{self.plugin_name}】同步索引器出错：{str(e)}\n{traceback.format_exc()}")
         finally:
-            self._sync_lock.release()
+            sync_lock.release()
 
     def __headers(self) -> Dict[str, str]:
         """
@@ -422,11 +449,16 @@ class JackettBridge(_PluginBase):
         if root.tag != "indexers":
             logger.warn(f"【{self.plugin_name}】Torznab 索引器列表根节点异常：{root.tag}")
             return None
+        # 只有完整目录可用于删除旧站点，不能把损坏的条目静默当作缺席。
+        if (root.text or "").strip():
+            logger.warn(f"【{self.plugin_name}】Torznab 索引器目录包含异常文本")
+            return None
         items: List[Dict[str, Any]] = []
-        for node in root.findall("indexer"):
-            indexer_id = str(node.attrib.get("id") or "").strip()
-            if not indexer_id:
-                continue
+        for node in root:
+            indexer_id = (node.get("id") or "").strip()
+            if node.tag != "indexer" or not indexer_id or (node.tail or "").strip():
+                logger.warn(f"【{self.plugin_name}】Torznab 索引器目录包含无效条目")
+                return None
             configured = str(node.attrib.get("configured") or "").strip().lower()
             items.append({
                 "id": indexer_id,
@@ -488,7 +520,11 @@ class JackettBridge(_PluginBase):
         if not isinstance(data, list):
             logger.error(f"【{self.plugin_name}】索引器列表返回数据格式异常")
             return None
-        return [item for item in data if isinstance(item, dict)]
+        if any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+               or not item["id"].strip() for item in data):
+            logger.warn(f"【{self.plugin_name}】管理接口索引器目录包含无效条目")
+            return None
+        return data
 
     def get_indexers(self) -> Optional[List[Dict[str, Any]]]:
         """
@@ -509,12 +545,8 @@ class JackettBridge(_PluginBase):
         indexers = []
         skipped = 0
         for item in data:
-            if not isinstance(item, dict):
-                continue
-            indexer_id = str(item.get("id") or "").strip()
+            indexer_id = item["id"].strip()
             indexer_name = str(item.get("name") or "").strip() or indexer_id
-            if not indexer_id:
-                continue
             if item.get("configured") is False:
                 skipped += 1
                 continue
@@ -705,6 +737,11 @@ class JackettBridge(_PluginBase):
                 site = Site.get_by_domain(None, domain)
                 created += 1
             else:
+                # 默认值只用于新增；已有站点的启用、排序、代理和超时由用户管理。
+                for key in ("pri", "proxy", "render", "timeout", "is_active"):
+                    payload.pop(key)
+                note = getattr(site, "note", None)
+                payload["note"] = {**(note if isinstance(note, dict) else {}), **payload["note"]}
                 changes = {k: v for k, v in payload.items() if getattr(site, k, None) != v}
                 if changes:
                     site.update(None, changes)
@@ -800,14 +837,9 @@ class JackettBridge(_PluginBase):
             )
             return results
 
-        # 已不在当前桥接列表中的残留站点直接跳过
-        if self._indexers:
-            current_ids = {str(item.get("indexer_id")) for item in self._indexers}
-            if str(indexer_id) not in current_ids:
-                logger.warn(
-                    f"【{self.plugin_name}】索引器 {indexer_id} 已不在桥接列表，跳过残留站点：{site.get('name')}"
-                )
-                return results
+        # 站点管理和助手可能仍持有上次同步的条目，包括整个快照已清空的情况。
+        if not any(item.get("indexer_id") == indexer_id for item in self.__apply_selection(self._indexers)):
+            return results
 
         site_name = str(site.get("name") or "").replace(f"{self.plugin_name}-", "", 1)
         # 系统站点分类（cat）与 Torznab 分类体系不同，这里只按媒体类型映射

@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -239,6 +240,7 @@ def test_refresh_keeps_media_type(monkeypatch, plugin, asynchronous):
     from app.schemas.types import MediaType
     plugin._indexers = [_indexer()]
     site = {"id": 9, "domain": plugin._indexers[0]["domain"], "indexer_id": "aither-api"}
+    plugin.site_oper.sites[site["domain"]] = SimpleNamespace(id=9, is_active=True)
     calls = []
     monkeypatch.setattr(plugin, "_JackettBridge__query_jackett", lambda **kw: calls.append(kw["mtype"]) or [])
     if asynchronous:
@@ -269,3 +271,110 @@ def test_pubdate_converts_to_local_timezone(monkeypatch, value):
     if value.startswith("Mon"):
         monkeypatch.setattr(module, "parsedate_to_datetime", lambda text: parsed)
     assert JackettBridge._JackettBridge__parse_pubdate(value) == "2026-11-09 16:00:00"
+
+
+def _mock_directory(monkeypatch, xml, admin=None):
+    def get(url, **kwargs):
+        if "torznab" in url:
+            return SimpleNamespace(status_code=200, text=xml)
+        if admin is not None:
+            return SimpleNamespace(status_code=200, text=json.dumps(admin), json=lambda: admin)
+        return None
+
+    monkeypatch.setattr(module, "RequestUtils", lambda **kw: SimpleNamespace(get_res=get))
+
+
+@pytest.mark.parametrize("xml, admin", [
+    ("<indexers><indexer/></indexers>", None),
+    ('<indexers><indexer id="a"/><indexer id=" "/></indexers>', None),
+    ("<indexers><error/></indexers>", None),
+    ("<error/>", [{"name": "a"}]),
+    ("<error/>", [{"id": "a"}, None]),
+    ("<error/>", [{"id": []}]),
+])
+def test_incomplete_directory_preserves_sites(monkeypatch, plugin, xml, admin):
+    """单条或部分条目损坏时，不用残缺的列表覆盖上次同步。"""
+    data, _ = configure_runtime(monkeypatch, plugin)
+    plugin._indexers = [_indexer(key, f"jackett-{key}.extend") for key in ("a", "b")]
+    plugin.sync_indexers(restore_only=True)
+    before = copy.deepcopy(data)
+    _mock_directory(monkeypatch, xml, admin)
+    plugin.sync_indexers()
+    assert plugin.site_oper.deleted == []
+    assert data == before
+    assert plugin._indexers == before["indexers"]
+
+
+@pytest.mark.parametrize("admin", [[], [{"id": "a", "name": "A"}]])
+def test_sync_preserves_new_config_and_restores_catalog(monkeypatch, plugin, admin):
+    """宿主已落库新配置但尚未重新初始化，旧同步只能发布目录数据。"""
+    data, config = configure_runtime(monkeypatch, plugin)
+    legacy = [{"value": "old", "title": "Old"}]
+    saved = {"enabled": False, "host": "https://new.invalid", "api_key": "new",
+             "selected_indexers": ["new"], "indexer_catalog": legacy, "custom": 1}
+    config.update(saved)
+    _mock_directory(monkeypatch, "<error/>", admin)
+    plugin.sync_indexers(register_sites=False)
+    assert config == saved
+    expected = [{"value": "a", "title": "A"}] if admin else []
+    plugin.init_plugin(saved)
+    assert plugin._indexer_catalog == expected
+    data.pop("indexer_catalog")
+    plugin.init_plugin(saved)
+    assert plugin._indexer_catalog == legacy
+
+
+def test_onlyonce_reset_preserves_form_values(monkeypatch, plugin):
+    _, config = configure_runtime(monkeypatch, plugin)
+    saved = {"onlyonce": True, "host": "example.invalid", "custom": 1}
+    config.update(saved)
+    monkeypatch.setattr(plugin, "_JackettBridge__start_sync_thread", lambda **kwargs: None)
+    plugin.init_plugin(saved)
+    assert config == {**saved, "onlyonce": False}
+
+
+def test_failed_sync_respects_reduced_selection(monkeypatch, plugin):
+    """缩小桥接范围后立即生效，目录请求失败也不能再查旧站点。"""
+    data, _ = configure_runtime(monkeypatch, plugin)
+    plugin._indexers = [_indexer(key, f"jackett-{key}.extend") for key in ("a", "b")]
+    plugin.sync_indexers(restore_only=True)
+    old = dict(plugin._indexers[1], id=2)
+    monkeypatch.setattr(JackettBridge, "get_indexers", lambda self: None)
+    plugin.init_plugin({"enabled": True, "host": plugin._host, "api_key": plugin._api_key,
+                        "selected_indexers": ["a"]})
+    plugin._sync_thread.join(2)
+    assert not plugin._sync_thread.is_alive()
+    calls = []
+    monkeypatch.setattr(plugin, "_JackettBridge__query_jackett", lambda **kw: calls.append(kw["indexer_id"]) or [])
+    plugin.search_torrents(sites=[1, 2])
+    plugin.refresh_torrents(site=old)
+    assert calls == ["a"]
+    assert [item["indexer_id"] for item in plugin._indexers] == ["a"]
+    assert len(data["indexers"]) == 2
+
+
+@pytest.mark.parametrize("reason", ["empty", "disabled", "deleted", "unselected", "mismatch"])
+def test_refresh_rejects_stale_site(monkeypatch, plugin, reason):
+    site = dict(_indexer(), id=9)
+    plugin._indexers = [] if reason == "empty" else [_indexer()]
+    if reason != "deleted":
+        plugin.site_oper.sites[site["domain"]] = SimpleNamespace(id=9, is_active=reason != "disabled")
+    if reason == "unselected":
+        plugin._selected_indexers = ["other"]
+    if reason == "mismatch":
+        site["domain"] = "jackett-other.extend"
+    calls = []
+    monkeypatch.setattr(plugin, "_JackettBridge__query_jackett", lambda **kw: calls.append(kw) or [])
+    plugin.refresh_torrents(site=site)
+    assert calls == []
+
+
+def test_scheduled_sync_stops_with_its_configuration(monkeypatch, plugin):
+    """调度器已取出的旧回调不能在关闭后重新注册虚拟站点。"""
+    data, _ = configure_runtime(monkeypatch, plugin)
+    job = plugin.get_service()[0]
+    plugin.init_plugin({"enabled": False, "host": plugin._host, "api_key": plugin._api_key})
+    _mock_directory(monkeypatch, '<indexers><indexer id="old"/></indexers>')
+    job["func"](**job.get("func_kwargs", {}))
+    assert plugin.site_oper.sites == {}
+    assert data == {}

@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlencode, urlparse
 
@@ -86,7 +87,7 @@ class JackettBridge(_PluginBase):
     # 插件图标
     plugin_icon = "Jackett_A.png"
     # 插件版本
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     # 插件标签
     plugin_label = "站点"
     # 插件作者
@@ -194,14 +195,19 @@ class JackettBridge(_PluginBase):
             config.get("selected_indexers") if "selected_indexers" in config
             else saved_config.get("selected_indexers")
         )
-        self._indexer_catalog = self.__normalize_catalog(
-            config.get("indexer_catalog")
-        ) or self.__normalize_catalog(saved_config.get("indexer_catalog"))
+        # 同步结果独立于用户表单。新目录即使为空也优先于旧版配置里的快照。
+        catalog = self.get_data("indexer_catalog")
+        if not isinstance(catalog, list):
+            catalog = config.get("indexer_catalog") or saved_config.get("indexer_catalog")
+        self._indexer_catalog = self.__normalize_catalog(catalog)
+        self._indexers = self.__apply_selection(self._indexers)
 
         if self._onlyonce:
             # 关闭状态下也允许只刷新索引器目录，但不注册虚拟站点
             self._onlyonce = False
-            self.__update_config()
+            # 宿主先保存再初始化，只复位一次性开关，不把运行时默认值写回表单。
+            if not saved_config or saved_config.get("onlyonce"):
+                self.update_config({**(saved_config or config), "onlyonce": False})
             if not self._enabled:
                 self.__cleanup_managed_sites()
             logger.info(
@@ -263,7 +269,8 @@ class JackettBridge(_PluginBase):
             "id": f"{self.__instance_id()}SyncIndexers",
             "name": "Jackett 索引器同步",
             "trigger": trigger,
-            "func": self.sync_indexers,
+            # 调度器取出回调后仍可能发生重配，绑定注册时的取消信号。
+            "func": partial(self.sync_indexers, _stop_event=self._sync_stop_event),
             "kwargs": {}
         }]
 
@@ -316,24 +323,40 @@ class JackettBridge(_PluginBase):
             thread.join(timeout=5)
 
     def stop_service(self) -> None:
-        """
-        停止插件后台服务并释放资源。
-
-        卸载流程会先从已安装列表移除本插件再执行停止，据此区分卸载与重载/关停：
-        仅在卸载场景清理站点管理中由本插件托管的虚拟站点。
-        """
+        """普通重载和停机只停止同步。卸载时额外清理当前实例的站点。"""
         self.__stop_sync_thread()
-        if self.is_clone:
-            return
+        if self.__is_uninstalling():
+            self.__cleanup_managed_sites()
+
+    def __is_uninstalling(self) -> bool:
+        """
+        V3 在移除安装记录前同步调用停止钩子，钩子没有卸载原因参数。
+        仅接受宿主两个卸载入口的实际代码对象和匹配的实例 ID。
+        不识别的调用路径按普通停机处理，避免误删站点。
+        """
+        entrypoints = (
+            ("app.api.endpoints.plugin", "uninstall_plugin"),
+            ("app.application.plugin.management", "uninstall_plugin_runtime"),
+        )
+        codes = {
+            getattr(getattr(sys.modules.get(module), name, None), "__code__", None)
+            for module, name in entrypoints
+        }
+        frame = None
         try:
-            installed = self.systemconfig.get(SystemConfigKey.UserInstalledPlugins) or []
+            frame = sys._getframe(1)
+            for _ in range(FRAME_WALK_LIMIT):
+                if frame is None:
+                    break
+                if any(frame.f_code is code for code in codes):
+                    plugin_id = frame.f_locals.get("plugin_id")
+                    return isinstance(plugin_id, str) and plugin_id.casefold() == self.__instance_id().casefold()
+                frame = frame.f_back
         except Exception as e:
-            logger.warn(f"【{self.plugin_name}】读取已安装插件列表失败，跳过卸载清理：{str(e)}")
-            return
-        if self.__class__.__name__ in installed:
-            return
-        logger.info(f"【{self.plugin_name}】插件已卸载，清理站点管理中的虚拟站点")
-        self.__cleanup_managed_sites()
+            logger.warn(f"【{self.plugin_name}】无法确认卸载操作，保留站点：{str(e)}")
+        finally:
+            del frame
+        return False
 
     # ------------------------------------------------------------------ 配置
 
@@ -398,26 +421,6 @@ class JackettBridge(_PluginBase):
             if indexer_id:
                 catalog.append({"title": title, "value": indexer_id})
         return catalog
-
-    def __update_config(self) -> None:
-        """
-        持久化当前插件配置，合并到已保存配置之上，避免覆盖并发保存的其他键。
-        """
-        config = self.get_config() or {}
-        config.update({
-            "enabled": self._enabled,
-            "onlyonce": self._onlyonce,
-            "host": self._host,
-            "api_key": self._api_key,
-            "password": self._password,
-            "cron": self._cron,
-            "search_timeout": self._search_timeout,
-            "search_budget": self._search_budget,
-            "result_num": self._result_num,
-            "selected_indexers": self._selected_indexers,
-            "indexer_catalog": self._indexer_catalog,
-        })
-        self.update_config(config)
 
     def __sync_signature(self) -> Dict[str, Any]:
         """
@@ -579,7 +582,7 @@ class JackettBridge(_PluginBase):
 
         :param restore_only: 仅使用本地快照恢复站点
         :param register_sites: 是否注册站点；关闭时的立即同步仅刷新目录
-        :param _stop_event: 后台任务创建时捕获的取消信号；定时调用使用当前代次
+        :param _stop_event: 创建后台任务或注册定时服务时捕获的取消信号
         """
         with self._state_lock:
             event = _stop_event if _stop_event is not None else self._sync_stop_event
@@ -615,7 +618,7 @@ class JackettBridge(_PluginBase):
                     self._indexers_authoritative = request._indexers_authoritative
                     self.save_data("last_sync", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                     self.save_data("synced_plugin_version", self.plugin_version)
-                    self.__update_config()
+                    self.save_data("indexer_catalog", self._indexer_catalog)
                 if register_sites:
                     registered, updated = self.__sync_helper_indexers()
                     self.__sync_site_records()
@@ -710,11 +713,16 @@ class JackettBridge(_PluginBase):
         if root.tag != "indexers":
             logger.warn(f"【{self.plugin_name}】Torznab 返回内容不是索引器目录")
             return None
+        # 只有完整目录可用于删除旧站点，不能把损坏的条目静默当作缺席。
+        if (root.text or "").strip():
+            logger.warn(f"【{self.plugin_name}】Torznab 索引器目录包含异常文本")
+            return None
         items: List[Dict[str, Any]] = []
-        for node in root.findall("indexer"):
-            indexer_id = str(node.attrib.get("id") or "").strip()
-            if not indexer_id:
-                continue
+        for node in root:
+            indexer_id = (node.get("id") or "").strip()
+            if node.tag != "indexer" or not indexer_id or (node.tail or "").strip():
+                logger.warn(f"【{self.plugin_name}】Torznab 索引器目录包含无效条目")
+                return None
             configured = str(node.attrib.get("configured") or "").strip().lower()
             items.append({
                 "id": indexer_id,
@@ -768,7 +776,11 @@ class JackettBridge(_PluginBase):
         if not isinstance(data, list):
             logger.error(f"【{self.plugin_name}】索引器列表返回数据格式异常")
             return None
-        return [item for item in data if isinstance(item, dict)]
+        if any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+               or not item["id"].strip() for item in data):
+            logger.warn(f"【{self.plugin_name}】管理接口索引器目录包含无效条目")
+            return None
+        return data
 
     def get_indexers(self) -> Optional[List[Dict[str, Any]]]:
         """
@@ -802,12 +814,8 @@ class JackettBridge(_PluginBase):
         indexers = []
         skipped = 0
         for item in data:
-            if not isinstance(item, dict):
-                continue
-            indexer_id = str(item.get("id") or "").strip()
+            indexer_id = item["id"].strip()
             indexer_name = str(item.get("name") or "").strip() or indexer_id
-            if not indexer_id:
-                continue
             if item.get("configured") is False:
                 skipped += 1
                 continue
@@ -893,14 +901,18 @@ class JackettBridge(_PluginBase):
         slug = re.sub(r"[^a-z0-9-]+", "-", str(indexer_id).lower()).strip("-") or "unknown"
         return f"{self.domain_prefix}{slug}.{self.__domain_suffix()}"
 
+    @staticmethod
+    def __site_domain(domain: str) -> str:
+        raw = urlparse(domain).hostname if "://" in domain else domain
+        return (raw or "").strip("/").lower()
+
     def __is_managed_domain(self, domain: str) -> bool:
         """
         只匹配当前实例的域名标签，主实例不接管分身的子域名。
         """
         if not domain:
             return False
-        raw = urlparse(domain).hostname if "://" in domain else domain
-        raw = (raw or "").strip("/").lower()
+        raw = self.__site_domain(domain)
         suffix = f".{self.__domain_suffix()}"
         if not raw.startswith(self.domain_prefix) or not raw.endswith(suffix):
             return False
@@ -1201,10 +1213,7 @@ class JackettBridge(_PluginBase):
         if site.get("indexer_id"):
             return str(site.get("indexer_id"))
 
-        domain = str(site.get("domain") or "")
-        if "://" in domain:
-            domain = urlparse(domain).hostname or domain
-        domain = domain.strip("/").lower()
+        domain = self.__site_domain(str(site.get("domain") or ""))
         # 通过域名反查已同步的索引器，兼容 ID 中含非法字符被替换的情况
         for indexer in self._indexers or []:
             if indexer.get("domain") == domain:
@@ -1289,14 +1298,13 @@ class JackettBridge(_PluginBase):
             )
             return []
 
-        # 已不在当前桥接列表中的残留站点直接跳过
-        if self._indexers:
-            current_ids = {str(item.get("indexer_id")) for item in self._indexers}
-            if str(indexer_id) not in current_ids:
-                logger.warn(
-                    f"【{self.plugin_name}】索引器 {indexer_id} 已不在桥接列表，跳过残留站点：{site.get('name')}"
-                )
-                return []
+        # 浏览可能携带同步前的旧站点对象。快照、域名及当前站点状态必须同时匹配。
+        domain = self.__site_domain(str(site.get("domain") or ""))
+        matches = [item for item in self._indexers
+                   if item.get("indexer_id") == indexer_id and item.get("domain") == domain]
+        site_ids = self.__normalize_site_ids(site.get("id"))
+        if not self.__filter_indexers_by_sites(matches, site_ids or None):
+            return []
 
         return self.__query_jackett(
             indexer_id=indexer_id,
@@ -1473,7 +1481,7 @@ class JackettBridge(_PluginBase):
         """
         selected = set(self.__normalize_site_ids(sites))
         filtered = []
-        for indexer in indexers:
+        for indexer in self.__apply_selection(indexers):
             if not self.__is_managed_domain(str(indexer.get("domain") or "")):
                 continue
             try:
