@@ -87,7 +87,7 @@ class JackettBridge(_PluginBase):
     # 插件图标
     plugin_icon = "Jackett_A.png"
     # 插件版本
-    plugin_version = "1.4.1"
+    plugin_version = "1.4.2"
     # 插件标签
     plugin_label = "站点"
     # 插件作者
@@ -619,15 +619,27 @@ class JackettBridge(_PluginBase):
                     self.save_data("last_sync", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                     self.save_data("synced_plugin_version", self.plugin_version)
                     self.save_data("indexer_catalog", self._indexer_catalog)
+                site_sync_complete = register_sites
                 if register_sites:
                     registered, updated = self.__sync_helper_indexers()
-                    self.__sync_site_records()
+                    _, _, site_sync_complete = self.__sync_site_records()
                 else:
                     registered = updated = 0
                     logger.info(f"【{self.plugin_name}】仅刷新索引器目录，未注册虚拟站点")
                 # 站点同步后保存，使快照包含本次生成的整型站点 ID。
                 self.save_data("indexers", self._indexers)
-                self.save_data("sync_signature", self.__sync_signature())
+                if register_sites:
+                    # 注册同步失败时，不能把当前快照视为已注册配置。
+                    self.save_data(
+                        "sync_signature",
+                        self.__sync_signature() if site_sync_complete else None,
+                    )
+                    if not site_sync_complete:
+                        logger.warn(f"【{self.plugin_name}】站点清理未完成，下次启动将重新获取索引器目录")
+                elif not restore_only:
+                    # 目录刷新会覆盖索引器快照，但不会同步站点，旧签名已不再对应该快照。
+                    # 重新启用时使其走完整同步，避免把未注册的目录恢复为站点。
+                    self.save_data("sync_signature", None)
                 logger.info(
                     f"【{self.plugin_name}】同步完成：索引器 {len(self._indexers)} 个，"
                     f"新注册 {registered} 个、更新 {updated} 个"
@@ -1081,9 +1093,27 @@ class JackettBridge(_PluginBase):
 
         :return: 被删除的站点数量
         """
-        removed = 0
+        removed_site_ids, _ = self.__delete_managed_site_records(self.__get_managed_site_records())
+        removed = len(removed_site_ids)
+        if removed:
+            logger.info(
+                f"【{self.plugin_name}】插件已关闭，清理站点管理中的虚拟站点 {removed} 个"
+            )
+        return removed
+
+    def __delete_managed_site_records(self, sites: List[Any]) -> Tuple[List[int], List[int]]:
+        """
+        根据每条站点记录的实际删除结果清理引用并发送事件。
+
+        单条删除失败只保留该站点及其引用，不阻断其他站点的收尾。
+
+        :param sites: 待删除的本实例托管站点
+        :return: (成功删除的站点 ID, 删除失败的站点 ID)
+        """
         removed_payloads: List[Dict[str, Any]] = []
-        for site in self.__get_managed_site_records():
+        removed_site_ids: List[int] = []
+        failed_site_ids: List[int] = []
+        for site in sites:
             site_id = getattr(site, "id", None)
             if not site_id:
                 continue
@@ -1091,8 +1121,9 @@ class JackettBridge(_PluginBase):
                 payload = self.__site_event_payload(site)
                 self.site_oper.delete(site_id)
                 removed_payloads.append(payload)
-                removed += 1
+                removed_site_ids.append(site_id)
             except Exception as e:
+                failed_site_ids.append(site_id)
                 logger.warn(
                     f"【{self.plugin_name}】删除虚拟站点失败（id={site_id}）：{str(e)}"
                 )
@@ -1105,28 +1136,24 @@ class JackettBridge(_PluginBase):
                     self.eventmanager.send_event(EventType.SiteDeleted, payload)
                 except Exception as e:
                     logger.warn(f"【{self.plugin_name}】发送站点删除事件失败：{str(e)}")
-            logger.info(
-                f"【{self.plugin_name}】插件已关闭，清理站点管理中的虚拟站点 {removed} 个"
-            )
-        return removed
+        return removed_site_ids, failed_site_ids
 
-    def __sync_site_records(self) -> Tuple[List[int], List[int]]:
+    def __sync_site_records(self) -> Tuple[List[int], List[int], bool]:
         """
         同步站点表记录：新增、更新并清理已失效的虚拟站点。
 
-        :return: (当前站点ID列表, 被删除的站点ID列表)
+        :return: (当前站点 ID, 已删除站点 ID, 清理是否完整)
         """
         if self.__sync_stopped():
-            return [], []
+            return [], [], False
         current_domains = {item.get("domain") for item in self._indexers if item.get("domain")}
         site_ids: List[int] = []
         removed_site_ids: List[int] = []
-        removed_payloads: List[Dict[str, Any]] = []
-        created = updated = removed = 0
+        created = updated = 0
 
         for indexer in self._indexers:
             if self.__sync_stopped():
-                return site_ids, removed_site_ids
+                return site_ids, removed_site_ids, False
             domain = indexer.get("domain")
             if not domain:
                 continue
@@ -1170,35 +1197,35 @@ class JackettBridge(_PluginBase):
                 # 快照记录整型站点 ID，供检索结果归属与按选中站点过滤使用
                 indexer["site_id"] = site.id
 
+        failed_site_ids: List[int] = []
         if self._indexers_authoritative:
+            stale_sites = []
             for site in self.__get_managed_site_records():
                 if self.__sync_stopped():
-                    return site_ids, removed_site_ids
+                    return site_ids, removed_site_ids, False
                 site_id = getattr(site, "id", None)
                 if site_id and getattr(site, "domain", "") not in current_domains:
-                    payload = self.__site_event_payload(site)
-                    self.site_oper.delete(site_id)
-                    removed_site_ids.append(site_id)
-                    removed_payloads.append(payload)
-                    removed += 1
+                    stale_sites.append(site)
+            removed_site_ids, failed_site_ids = self.__delete_managed_site_records(stale_sites)
 
-        if removed_payloads:
-            self.__remove_site_ids_from_system_config(
-                [payload.get("site_id") for payload in removed_payloads if payload.get("site_id")]
+        removed = len(removed_site_ids)
+        if failed_site_ids:
+            logger.warn(
+                f"【{self.plugin_name}】本轮有 {len(failed_site_ids)} 个虚拟站点未能清理，将在下次完整同步重试"
             )
-            for payload in removed_payloads:
-                try:
-                    self.eventmanager.send_event(EventType.SiteDeleted, payload)
-                except Exception as e:
-                    logger.warn(f"【{self.plugin_name}】发送站点删除事件失败：{str(e)}")
+        sync_complete = not failed_site_ids
 
         if created or updated or removed:
             # 虚拟域名不可访问，不向宿主发送带 domain 的 SiteUpdated，避免它去抓图标/用户数据
-            self.eventmanager.send_event(EventType.SiteUpdated, {"plugin_id": self.plugin_name})
+            try:
+                self.eventmanager.send_event(EventType.SiteUpdated, {"plugin_id": self.plugin_name})
+            except Exception as e:
+                sync_complete = False
+                logger.warn(f"【{self.plugin_name}】发送站点更新事件失败：{str(e)}")
             logger.info(
                 f"【{self.plugin_name}】同步站点记录：新增 {created} 个、更新 {updated} 个、清理 {removed} 个"
             )
-        return site_ids, removed_site_ids
+        return site_ids, removed_site_ids, sync_complete
 
     # ------------------------------------------------------------------ 检索
 
