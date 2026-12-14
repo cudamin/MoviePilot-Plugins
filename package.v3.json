@@ -57,7 +57,7 @@
     "name": "JackettBridge",
     "description": "将 Jackett 中已配置的索引器接入 MoviePilot 搜索与订阅。",
     "labels": "站点",
-    "version": "1.4.1",
+    "version": "1.4.2",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Jackett_A.png",
     "author": "tafei",
     "author_url": "https://github.com/cudamin",
@@ -65,6 +65,7 @@
     "release": true,
     "system_version": ">=3.0.1",
     "history": {
+      "v1.4.2": "修复部分站点清理失败后的重试；关闭期间刷新目录后使旧签名失效，避免重新启用时恢复错误站点；关闭插件后保留快照恢复语义。",
       "v1.4.1": "修复残缺目录误删站点、后台同步覆盖配置、直接卸载后站点残留及检索旧站点的问题。",
       "v1.4.0": "修复分身站点隔离、关闭及重配后的旧同步写入、订阅与手动分页站点选择、站点设置被覆盖、媒体类型筛选、发布时间时区及空索引器清理；音乐订阅建议使用爬虫刷新模式。",
       "v1.3.10": "修复关闭状态立即同步、配置变更后完整同步、站点删除残留、重复更新与单条坏数据丢批；新增总检索时限与同步线程停止收尾",
