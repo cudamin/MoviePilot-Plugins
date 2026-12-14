@@ -176,6 +176,10 @@ class ViewMixin:
         show_queue = (view == "route" and self._auto_failover) or modes.get("legacy")
         button = partial(self._button, params={"pid": pid})
         tags, actions, more = [], [], []
+        favorite = profile.get("favorite") is True
+        if favorite:
+            tags.append(_tag("★ 收藏", True))
+        more.append(button("取消收藏" if favorite else "收藏", "favorite", title=f"{'取消收藏' if favorite else '收藏'} {name}"))
         if show_queue and primary:
             tags.append(_tag("首选", True))
         if target and not active and view != "stack":
@@ -237,7 +241,7 @@ class ViewMixin:
                              button("确认覆盖", "save_current", params={"name": profile.get("name")}, color="warning",
                                     disabled=not profile.get("name"), title=f"用当前配置覆盖 {name}"))
         blocker = self._deletion_blocker(pid) if modes["available"] else ""
-        delete = _confirm("删除配置", blocker or f"将删除「{name}」，此操作无法撤销。",
+        delete = _confirm("删除配置", blocker or f"将删除「{name}」，历史版本不能恢复已删除的密钥。",
                           button("确认删除", "delete", color="error", disabled=bool(blocker), title=blocker or f"删除配置 {name}"))
         details = group("ms-more", node("summary", "更多操作", **{"aria-label": f"{name} 的更多操作"}),
                         group("ms-more-body", _text(clean(summary)), _text(clean(checked.get("message"))),
@@ -257,17 +261,49 @@ class ViewMixin:
         listing = group("ms-queue", *items, tag="ol") if items else _text("暂无备选配置，在供应商列表中点击“加入队列”。")
         check = self._button("立即检查", "failover_now", variant="outlined", disabled=not self._enabled,
                              title="检查当前配置，必要时执行故障转移")
-        return group("ms-queue-panel", heading, _text("按队列顺序尝试连接，在更多操作中调整顺序。"), listing, check, tag="section")
+        return group("ms-queue-panel", heading, _text(f"分配策略：{self._strategy_label()}。可在自动切换页调整。"), listing, check, tag="section")
 
-    def _policy_panel(self):
+    def _strategy_label(self):
+        return dict(self._ROUTE_OPTIONS).get(getattr(self, "_route_strategy", ""), "按队列顺序")
+
+    def _benchmark_panel(self, clean):
+        report = self._route_overview()
+        rows = report["rows"]
+        labels = {"open": "熔断冷却", "half_open": "恢复确认"}
+        summary = [node("strong", "队列延迟"), _text("最近 30 分钟内的 20 次样本。测速将调用所有可用队列模板，可能产生费用。")]
+        if report["message"]:
+            summary.append(_text(clean(report["message"])))
+        for row in rows[:20]:
+            parts = []
+            if row["state"] in labels:
+                parts.append(labels[row["state"]])
+            for field, name in (("first_token_ms", "首段"), ("elapsed_ms", "全程")):
+                if row[field] is not None:
+                    parts.append(f"{name} {row[field]} ms")
+            if not row["samples"]:
+                parts.append("暂无样本")
+            else:
+                parts.append(f"失败 {row['failures']}/{row['samples']}")
+            parts.append(f"在途 {row['inflight']}")
+            if getattr(self, "_route_strategy", "") == "weighted":
+                parts.append(f"权重 {row['weight']}")
+            summary.append(group("ms-log", _text(clean(row["name"]), "ms-wrap"), _text(" · ".join(parts))))
+        if len(rows) > 20:
+            summary.append(_text(f"仅显示前 20 项，测速包含全部 {len(rows)} 项。"))
+        summary.append(self._button("测速中" if report["running"] else f"测量队列延迟（{len(rows)}）", "benchmark",
+                                    variant="outlined", disabled=report["running"] or not self._enabled or not rows))
+        return group("ms-measure", *summary)
+
+    def _policy_panel(self, clean):
         rules = [("失败阈值", f"连续 {self._fail_threshold} 次"), ("探活周期", self._check_cron)]
+        rules.append(("路由分配", self._strategy_label()))
         for label, enabled in (("即时接管", self._enabled and self._takeover), ("恢复首选", self._enabled and self._auto_recover),
                                ("全局参数", self._apply_global)):
             rules.append((label, "开启" if enabled else "关闭"))
         rows = [group("ms-rule", node("span", label, classes="ms-muted"), node("span", value, classes="ms-rule-value"))
                 for label, value in rules]
         return _tool("policy", "运行策略", f"连续失败 {self._fail_threshold} 次触发切换" if self._enabled and self._auto_failover
-                     else "自动切换未开启", *rows, _text("可在插件设置中调整检查与切换策略。", "ms-muted mt-3"))
+                     else "自动切换未开启", *rows, self._benchmark_panel(clean))
 
     def _discovery_card(self, discovery, clean):
         providers = discovery.get("providers") or {}
@@ -283,7 +319,8 @@ class ViewMixin:
         buttons = _actions(self._button("发现模型", "discover", color="primary", variant="tonal", disabled=running),
                            self._button("导入全部", "import_discovered", variant="outlined", disabled=blocked or not count),
                            self._button("清除结果", "clear_discovery", disabled=running or not providers))
-        body = [_text(clean(host) if host != "-" else "沿用当前端点"), buttons]
+        body = [_text(clean(host) if host != "-" else "沿用当前端点"), buttons,
+                _text("到设置 → 模型发现，搜索完整目录、收藏或批量添加模型。")]
         if warning:
             body.append(_text(warning))
         if not providers:
@@ -408,7 +445,8 @@ class ViewMixin:
         return _wrap(*content, tag="section"), queue_panel
 
     def _management(self):
-        return _tool("manage", "配置管理", "统一参数、命名与清理",
+        return _tool("manage", "配置管理", "备份、命名与清理",
+                     _text("在设置 → 基础 → 模板备份与恢复中复制 JSON、预检导入或回滚历史版本。"),
                      self._button("规范配置名称", "normalize_names", params={"scope": "discover"}),
                      _confirm("应用全局参数", "将更新所有配置，同时写入系统设置。",
                               self._button("确认应用", "apply_global", color="warning")),
@@ -445,12 +483,13 @@ class ViewMixin:
         main.append(providers)
         logs = (self._runtime or {}).get("log") or []
         rows = [group("ms-log", _text(item.get("time") or "—"), _text(clean(item.get("text")), "ms-wrap")) for item in logs[:20]]
-        history = _tool("history", "运行记录", f"最近 {len(rows)} 条记录" if rows else "暂无运行记录", *rows,
+        history = _tool("history", "运行记录", "用量、费用与供应商健康", node("strong", "网关用量"), self._usage_panel(),
+                        node("strong", f"最近 {len(rows)} 条记录" if rows else "暂无运行记录"), *rows,
                         _confirm("清空记录", f"将清空全部 {len(logs)} 条记录。",
                                  self._button("确认清空", "clear_log", color="error", disabled=not rows)))
         tools = [queue] if queue else []
         tools.extend([_heading(node("h2", "工具"), self._button("刷新", "noop", icon="mdi-refresh")),
-                      self._discovery_card(discovery, clean), self._policy_panel(), history, self._management()])
+                      self._discovery_card(discovery, clean), self._policy_panel(clean), history, self._management()])
         content.append(group("ms-workspace", group("ms-main", *main), group("ms-tools", *tools, tag="aside")))
         link = node("a", "CC Switch 源码", href=SOURCE_URL, target="_blank", rel="noopener noreferrer")
         content.append(group("ms-footer", node("span", f"{self.plugin_name} {self.plugin_version} · " +

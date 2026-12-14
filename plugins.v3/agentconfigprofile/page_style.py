@@ -130,6 +130,11 @@ PAGE_STYLE = """
 .mp-switch .ms-tool-body > * + * { margin-top: 8px; }
 .mp-switch .ms-tool-body .ms-actions { gap: 6px; }
 .mp-switch .ms-tool-body .ms-button { min-width: 0; padding-inline: 9px; }
+.mp-switch .ms-measure, .mp-switch .ms-tool-body > .ms-wrap { display: grid; gap: 8px; min-width: 0;
+  font-size: 13px; overflow-wrap: anywhere; max-height: 430px; overflow-y: auto; }
+.mp-switch .ms-measure .ms-button { justify-self: start; }
+.mp-switch .ms-tool-body .ms-wrap > .ms-wrap { padding-block: 6px; border-top: 1px solid var(--line); }
+.mp-switch .ms-tool-body .ms-wrap summary { color: var(--accent); padding-block: 6px; }
 .mp-switch .ms-rule { font-size: 13px; padding-block: 4px; }
 .mp-switch .ms-log { font-size: 13px; padding: 6px 0; border-top: 1px solid var(--line); }
 .mp-switch .ms-log .ms-muted { font-size: 12px; }

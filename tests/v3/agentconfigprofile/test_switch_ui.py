@@ -5,7 +5,8 @@ from copy import deepcopy
 import pytest
 
 from .test_mode_views import set_modes
-from .test_plugin import PLUGIN_ID, plugin as plugin, profile
+from .test_plugin import PLUGIN_ID, profile
+from .test_plugin import plugin as plugin
 from .test_views import actions, nodes, visible_text
 
 

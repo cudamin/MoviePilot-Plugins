@@ -8,10 +8,12 @@ from urllib.parse import urlparse
 
 from app.sdk.logging import logger
 
+from .onboarding import OnboardingMixin, _local_url
+
 _TEMPERATURE_UNSET = object()
 
 
-class DiscoveryMixin:
+class DiscoveryMixin(OnboardingMixin):
     def _load_discovery(self) -> dict:
         with self._lock:
             data = self.get_data(self.DATA_KEY_DISCOVERY)
@@ -81,13 +83,11 @@ class DiscoveryMixin:
             models = self._run_coro(lambda: LLMHelper().get_models(
                 provider="anthropic-compatible" if provider == "anthropic" else provider,
                 api_key=api_key, base_url=base_url, force_refresh=True,
-                use_proxy=bool(getattr(self._settings, "LLM_USE_PROXY", False)),
+                use_proxy=not _local_url(base_url) and bool(getattr(self._settings, "LLM_USE_PROXY", False)),
             ))
         except Exception as err:
             message = str(err) or err.__class__.__name__
-            if api_key and len(api_key) > 6:
-                message = self._sanitize(message)
-            return False, message[:180], []
+            return False, self._sanitize(message.replace(api_key, "***") if api_key else message)[:180], []
 
         records = {}
         capabilities = ("supports_reasoning", "supports_image_input", "supports_audio_input")
@@ -116,7 +116,7 @@ class DiscoveryMixin:
         if key and endpoint and endpoint == text(getattr(self, "_discovery_base_url_runtime", "")):
             return key
         key = text(self._discover_api_key)
-        configured = text(self._discover_base_url) or text(getattr(self._settings, "LLM_BASE_URL", ""))
+        configured = text(getattr(self, "_bound_discovery_url", self._discover_base_url))
         if key and endpoint and endpoint == configured:
             return key
         current = self._current_llm_config()
@@ -167,12 +167,14 @@ class DiscoveryMixin:
         providers = result["providers"]
         try:
             host = self._host_of(base_url)
-            for provider in self._discover_providers:
+            for provider in self._discovery_providers(base_url):
                 if self._is_cancelled(*task):
                     return
-                ok, message, models = self._list_models(provider, self._api_base(base_url), api_key)
+                ok, message, models = self._list_models(provider, self._provider_url(provider, base_url), api_key)
                 if self._is_cancelled(*task):
                     return
+                if provider == "openai" and (protocol := self._detected_protocol(base_url)):
+                    models = [dict(model, api_protocol=protocol) for model in models]
                 providers[provider] = {
                     "label": self._DISCOVER_PROVIDERS.get(provider, provider),
                     "ok": ok, "message": message, "count": len(models), "models": models,
@@ -195,10 +197,11 @@ class DiscoveryMixin:
                 self._notify_safe("智能助手模型探测完成",
                                   f"端点：{host}\n{summary}\n{result.get('import_message') or '未自动导入模板'}")
         except Exception as err:
-            result.update(status="error", message=self._sanitize(err)[:180], finished_at=self._now())
+            error = str(err).replace(api_key, "***") if api_key else str(err)
+            result.update(status="error", message=self._sanitize(error)[:180], finished_at=self._now())
             if not self._is_cancelled(*task):
                 self._save_discovery(result)
-            logger.error(f"{self.plugin_name}：模型探测失败 - {err}")
+            logger.error(f"{self.plugin_name}：模型探测失败 - {result['message']}")
         finally:
             if generation == getattr(self, "_generation", generation) and self._is_cancelled(*task):
                 current = self._load_discovery()
@@ -209,8 +212,10 @@ class DiscoveryMixin:
     def _model_endpoint(self, provider: str, base_url: str, api_key: str, model: dict) -> dict:
         """查重和快照使用相同的协议与凭据边界，命中已有模板时跳过参数转换。"""
         protocol = self._g_api_protocol if self._apply_global else getattr(self._settings, "LLM_API_PROTOCOL", None)
+        if provider == "openai" and not self._apply_global:
+            protocol = model.get("api_protocol") or self._detected_protocol(base_url) or protocol
         llm = {"LLM_PROVIDER": provider, "LLM_MODEL": str(model.get("id")),
-               "LLM_BASE_URL": self._api_base(base_url), "LLM_API_PROTOCOL": str(protocol or "auto")}
+               "LLM_BASE_URL": self._provider_url(provider, base_url), "LLM_API_PROTOCOL": str(protocol or "auto")}
         if self._include_credentials and api_key:
             llm["LLM_API_KEY"] = api_key
         return llm
@@ -224,7 +229,7 @@ class DiscoveryMixin:
         llm = self._model_endpoint(provider, base_url, api_key, model)
         llm.update({
             "LLM_BASE_URL_PRESET": None, "LLM_USER_AGENT": None,
-            "LLM_USE_PROXY": bool(getattr(settings, "LLM_USE_PROXY", False)),
+            "LLM_USE_PROXY": not _local_url(base_url) and bool(getattr(settings, "LLM_USE_PROXY", False)),
             "LLM_THINKING_LEVEL": str(getattr(settings, "LLM_THINKING_LEVEL", None) or "off"),
             "LLM_WEB_SEARCH_MODE": str(getattr(settings, "LLM_WEB_SEARCH_MODE", None) or "local"),
             "LLM_TEMPERATURE": None if temperature is None else float(temperature),
@@ -283,6 +288,9 @@ class DiscoveryMixin:
         """调用方持有状态锁，入锁前已读取温度，避免反向获取应用锁。"""
         candidate = self._model_endpoint(provider, base_url, api_key, model)
         for profile in profiles:
+            if candidate.get("LLM_API_KEY") and not self._profile_llm(profile).get("LLM_API_KEY"):
+                # 旧的无密钥快照不可吞掉本次明确提供的密钥，也不覆盖其原有配置。
+                continue
             if self._profile_is_active(profile, candidate):
                 return False, profile.get("name")
         name = self._profile_name_for(profiles, provider, base_url, candidate["LLM_MODEL"])

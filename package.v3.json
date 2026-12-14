@@ -36,7 +36,7 @@
     "name": "MP Switch",
     "description": "参考CC Switch制作，仓库地址https://github.com/farion1231/cc-switch?tab=readme-ov-file",
     "labels": "智能助手",
-    "version": "3.0.3",
+    "version": "4.0.0",
     "icon": "agentresourceofficer.png",
     "author": "tafei",
     "author_url": "https://github.com/cudamin",
@@ -44,6 +44,7 @@
     "release": true,
     "system_version": ">=3.0.1",
     "history": {
+      "v4.0.0": "新增供应商预设与协议识别、Responses 网关、模型搜索收藏与批量操作、队列测速及七种路由策略、用量和费用统计、脱敏模板迁移与历史版本回滚。",
       "v3.0.3": "支持粘贴带版本号的完整调用地址，取消模型目录 200 项截断，优先展示白名单和正则命中项，正则无效时暂停批量导入。优化供应商详情、设置页、仪表盘和手机布局，区分模式预览与启用，为覆盖、删除和批量清理增加确认步骤。",
       "v3.0.2": "精简重复逻辑并加固模式启动回滚、并发任务取消、批量导入及网关重载恢复。",
       "v3.0.1": "修复探测凭据隔离、模式切换及并发故障转移状态，改进超时、聚合成员清理和失败回滚。",

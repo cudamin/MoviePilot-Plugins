@@ -10,8 +10,10 @@ from typing import Any
 
 from app.sdk.logging import logger
 
+from .backups import BackupMixin
 
-class ProfileMixin:
+
+class ProfileMixin(BackupMixin):
     # 表单键、宿主设置和缺省值共用一份定义。只有 LLM 项随供应商快照保存。
     _GLOBAL_FIELDS = {
         "g_thinking_level": ("LLM_THINKING_LEVEL", "off"), "g_use_proxy": ("LLM_USE_PROXY", True),
@@ -28,7 +30,7 @@ class ProfileMixin:
 
     def _save_profiles(self, profiles: list[dict]):
         with self._lock:
-            self.save_data(self.DATA_KEY_PROFILES, profiles)
+            self._write_profiles_with_history(profiles)
 
     def _update_profiles(self, edit) -> int:
         """批量编辑快照或名称。回调只修改当前模板，不在状态锁内取应用锁。"""
@@ -160,8 +162,8 @@ class ProfileMixin:
         provider = cls._identity_text(llm.get("LLM_PROVIDER"))
         if not provider or provider != cls._identity_text(current.get("LLM_PROVIDER")):
             return False
-        base_url = cls._identity_text(llm.get("LLM_BASE_URL"))
-        return not base_url or base_url == cls._identity_text(current.get("LLM_BASE_URL"))
+        return all(cls._identity_text(llm.get(key)) == cls._identity_text(current.get(key))
+                   for key in ("LLM_BASE_URL", "LLM_BASE_URL_PRESET"))
 
     def _profile_is_active(self, profile: dict, current: dict) -> bool:
         return self._same_endpoint(self._effective_llm(self._profile_llm(profile)), current)

@@ -6,6 +6,8 @@ from copy import deepcopy
 
 from app.sdk.logging import logger
 
+from .routing import RoutingMixin
+
 MODE_NAMES = {"direct": "直连", "route": "路由", "stack": "聚合"}
 MODE_DATA_KEY = "switch_mode"
 PUBLIC_MODE_DEFAULTS = dict(active="direct", view="direct", direct_id="", route_id="", stack_members=[],
@@ -20,7 +22,7 @@ def _owns_gateway(raw: dict, gateway: dict) -> bool:
     return raw.get("LLM_BASE_URL") == gateway.get("base_url") and raw.get("LLM_API_KEY") == gateway.get("api_key")
 
 
-class ModeMixin:
+class ModeMixin(RoutingMixin):
     _gateway = None
 
     def _mode_state(self) -> dict:
@@ -72,9 +74,9 @@ class ModeMixin:
     def _raw_llm_config(self) -> dict:
         return {k: getattr(self._settings, k, None) for k in self._LLM_SETTING_KEYS if hasattr(self._settings, k)}
 
-    def _direct_llm(self) -> dict:
+    def _direct_llm(self, profiles=None) -> dict:
         state = self._mode_state()
-        direct = self._find_by_id(self._load_profiles(), state["direct_id"])
+        direct = self._find_by_id(self._load_profiles() if profiles is None else profiles, state["direct_id"])
         snapshot = state.get("direct_snapshot") or {}
         template = self._profile_llm(direct or {})
         config = {**snapshot, **template}
@@ -86,16 +88,19 @@ class ModeMixin:
         return deepcopy(config)
 
     def _route_candidate(self, pid: str) -> dict:
-        profile = self._find_by_id(self._load_profiles(), pid)
+        profiles = self._load_profiles()
+        return self._profile_candidate(self._find_by_id(profiles, pid), profiles)
+
+    def _profile_candidate(self, profile, profiles) -> dict:
         if not profile:
             raise ValueError("路由供应商配置不存在")
         llm = self._overlay_global(self._effective_llm(self._profile_llm(profile)))
         if not llm.get("LLM_API_KEY"):
-            direct = self._direct_llm()
+            direct = self._direct_llm(profiles)
             if self._profile_key_compatible(llm, direct):
                 llm["LLM_API_KEY"] = direct.get("LLM_API_KEY")
-        if str(llm.get("LLM_PROVIDER") or "") not in self._DISCOVER_PROVIDERS:
-            raise ValueError("本地代理目前支持 OpenAI 兼容、DeepSeek 与 Anthropic API Key 配置")
+        if str(llm.get("LLM_PROVIDER") or "") not in (*self._DISCOVER_PROVIDERS, "google", "anthropic-compatible"):
+            raise ValueError("本地代理支持 OpenAI 兼容、DeepSeek、Gemini 与 Anthropic API Key 配置")
         if not llm.get("LLM_MODEL") or not llm.get("LLM_API_KEY"):
             raise ValueError("路由配置需要模型和所属端点的 API Key")
         gateway = self._mode_state()["gateway"] or {}
@@ -177,10 +182,15 @@ class ModeMixin:
                           for item in self._gateway_catalog())
         return models
 
-    def _valid_routes(self, ids):
+    def _valid_routes(self, ids=None):
+        # 一次读取队列快照，避免每个请求为每个候选重新反序列化整个模板库。
+        profiles = self._load_profiles()
+        by_id = {p["id"]: p for p in profiles}
+        if ids is None:
+            ids = (pid for pid, p in by_id.items() if self._in_failover_queue(p))
         for pid in ids:
             try:
-                yield self._route_candidate(pid)
+                yield self._profile_candidate(by_id.get(pid), profiles)
             except ValueError:
                 continue
 
@@ -203,11 +213,11 @@ class ModeMixin:
             return [candidate]
         if active == "stack" or not self._auto_failover:
             return [self._route_candidate(state["route_id"])]
-        queue = (p["id"] for p in self._load_profiles() if self._in_failover_queue(p))
-        candidates = [c for c in self._valid_routes(queue) if self._circuit_for(c["llm"]).is_available()]
-        if not candidates:
-            raise ValueError("自动切换队列没有可用供应商")
-        return candidates[:self._FAILOVER_MAX_TRY]
+        with self._lock:
+            candidates = [c for c in self._valid_routes() if self._route_available(c)]
+            if not candidates:
+                raise ValueError("自动切换队列没有可用供应商")
+            return self._rank_routes(candidates)[:self._FAILOVER_MAX_TRY]
 
     def gateway_permit(self, candidate: dict) -> bool:
         with self._lock:

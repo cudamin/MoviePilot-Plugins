@@ -1,4 +1,4 @@
-"""插件持有的仅 loopback OpenAI Chat Completions 网关。"""
+"""插件持有的仅 loopback Chat Completions / Responses 网关。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass
 from functools import partial
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -31,8 +32,33 @@ from .protocol import (
     stream_event,
     usage_payload,
 )
+from .protocols import (
+    ResponsesOutput,
+    invocation,
+    merge_usage,
+    normalize_upstream,
+    parse_responses,
+)
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Attempt:
+    """在响应转交给 ASGI 之后，仍由同一对象持有本次尝试的计量数据。"""
+    started: float
+    success: bool | None = None
+    first_token_ms: float | None = None
+    usage: dict | None = None
+    error: str = ''
+
+    def observe(self, delta, usage):
+        if self.first_token_ms is None and any(value for key, value in delta.items() if key != 'role'):
+            self.first_token_ms = self.elapsed()
+        self.usage = merge_usage(self.usage, usage)
+
+    def elapsed(self):
+        return (time.monotonic() - self.started) * 1000
 
 
 async def _before(operation, deadline):
@@ -92,7 +118,7 @@ class _OwnedStreamingResponse(StreamingResponse):
                          headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         self._cleanup = AsyncExitStack()
         self._cleanup.push_async_callback(gateway._close, model, iterator)
-        self._cleanup.callback(lambda: gateway._record(selected, outcome[0]))
+        self._cleanup.push_async_callback(gateway._record, selected, outcome)
         self._cleanup.push_async_callback(self.body_iterator.aclose)
 
     async def __call__(self, scope, receive, send):
@@ -126,6 +152,7 @@ class LocalGateway:
         self.app.add_middleware(_RequestBoundary, gateway=self)
         self.app.add_api_route("/v1/models", self._models, methods=["GET"])
         self.app.add_api_route("/v1/chat/completions", self._chat, methods=["POST"])
+        self.app.add_api_route("/v1/responses", self._chat, methods=["POST"])
 
     @staticmethod
     def _timeout(value):
@@ -232,6 +259,11 @@ class LocalGateway:
         try:
             if not hasattr(model, "max_retries"):
                 raise ProtocolError("上游 SDK 不支持关闭重试", code="adapter_error", status=502)
+            if llm['LLM_PROVIDER'] == 'google':
+                # Google SDK 使用总尝试次数，且其同步和异步客户端均由当前请求独占。
+                model.max_retries, model.timeout = 1, options['timeout']
+                model.__dict__['_mp_switch_owned_google_client'] = model.client
+                return model
             model.max_retries = 0
             timeout_field = "request_timeout" if hasattr(model, "request_timeout") else "default_request_timeout"
             if not hasattr(model, timeout_field):
@@ -264,11 +296,21 @@ class LocalGateway:
             await self._close(model)
             raise
 
-    def _record(self, selected, outcome):
+    def _hook(self, name, *args):
         try:
-            self.plugin.gateway_record(selected, outcome)
+            if operation := getattr(self.plugin, name, None):
+                operation(*args)
         except Exception as error:  # noqa: BLE001
-            _logger.warning("本地网关记录上游结果失败（%s）", type(error).__name__)
+            _logger.warning("网关回调 %s 失败（%s）", name, type(error).__name__)
+
+    async def _record(self, selected, outcome):
+        elapsed = outcome.elapsed()
+        self._hook('_route_end', selected)
+        self._hook('gateway_record', selected, outcome.success)
+        if getattr(self.plugin, '_record_usage', None):
+            with anyio.CancelScope(shield=True):
+                await asyncio.to_thread(self._hook, '_record_usage', selected, outcome.success, elapsed,
+                                        outcome.usage, outcome.first_token_ms, outcome.error)
 
     async def _close(self, model, iterator=None):
         from app.agent.llm.helper import LLMHelper
@@ -288,11 +330,17 @@ class LocalGateway:
                 client = getattr(model, "__dict__", {}).get("_mp_switch_owned_anthropic_client")
                 if client is not None and not client.is_closed():
                     await close(" Anthropic 客户端", lambda: client.close())
+                google = getattr(model, '__dict__', {}).get('_mp_switch_owned_google_client')
+                if google is not None:
+                    await close(' Google 异步客户端', lambda: google.aio.aclose())
+                    await close(' Google 同步客户端', lambda: asyncio.to_thread(google.close))
 
     async def _chat(self, request: Request):
         try:
             try:
-                payload = parse_request(await request.json())
+                responses = request.url.path.endswith('/responses')
+                body = await request.json()
+                payload = parse_responses(body) if responses else parse_request(body)
             except ProtocolError:
                 raise
             except ValueError as error:
@@ -304,7 +352,8 @@ class LocalGateway:
                 raise ProtocolError("模型不存在或当前代理模式不可用", code="model_not_found", status=404) from error
             if not candidates:
                 raise ProtocolError("模型不存在或无可用供应商", code="model_not_found", status=404)
-            identifier, created = f"chatcmpl-{uuid4().hex}", int(time.time())
+            identifier = ('resp_' if responses else 'chatcmpl-') + uuid4().hex
+            created = int(time.time())
             failover_deadline = time.monotonic() + self._FAILOVER_TIMEOUT
             last_error = None
             for source in candidates[:8]:
@@ -318,47 +367,48 @@ class LocalGateway:
                     continue
                 model = iterator = None
                 transferred = False
+                outcome = _Attempt(now)
+                self._hook('_route_begin', selected)
                 try:
+                    output = ResponsesOutput(identifier, payload.model, created) if responses else None
                     self._validate_target(selected)
+                    upstream = {**selected, 'llm': normalize_upstream(selected['llm'])}
                     sdk_timeout = max(self.timeout, self._STREAM_IDLE_TIMEOUT) if payload.stream else self.timeout
                     options = {**payload.options, "streaming": payload.stream, "timeout": sdk_timeout}
-                    result = self.transport_factory(selected, options)
+                    result = self.transport_factory(upstream, options)
                     model = await _before(result, deadline) if inspect.isawaitable(result) else result
                     if model is None:
                         raise ProtocolError("上游 SDK 未创建模型", code="adapter_error", status=502)
-                    runnable = model
-                    if payload.tools:
-                        bind = getattr(model, "bind_tools", None)
-                        if not callable(bind):
-                            raise ProtocolError("上游 SDK 不支持工具调用", code="adapter_error", status=502)
-                        bind_options = {"tool_choice": payload.tool_choice} if payload.tool_choice is not None else {}
-                        runnable = bind(payload.tools, **bind_options)
+                    runnable, invocation_options = invocation(payload, upstream['llm'], model)
                     if not payload.stream:
-                        reply = await _before(runnable.ainvoke(payload.messages, **payload.options), deadline)
+                        reply = await _before(runnable.ainvoke(payload.messages, **invocation_options), deadline)
                         body = completion(reply, identifier=identifier, model=payload.model, created=created)
-                        response = JSONResponse(body)
-                        self._record(selected, True)
+                        outcome.usage = body.get('usage')
+                        response = JSONResponse(output.complete(body) if output else body)
+                        outcome.success = True
                         return response
                     # HTTP 200 前预读并验证首段，此后由响应负责结算和关闭。
-                    iterator = runnable.astream(payload.messages, **payload.options).__aiter__()
+                    iterator = runnable.astream(payload.messages, **invocation_options).__aiter__()
                     first = await _before(anext(iterator), deadline)
                     delta = message_payload(first, streaming=True)
                     compact_json(delta)
-                    outcome = [None]
-                    stream = self._stream(first, delta, iterator, payload, identifier, created, outcome)
+                    outcome.observe(delta, usage_payload(first))
+                    stream = self._stream(first, delta, iterator, payload, identifier, created, outcome, output)
                     response = _OwnedStreamingResponse(stream, gateway=self, selected=selected, model=model,
                                                        iterator=iterator, outcome=outcome)
                     transferred = True
                     return response
                 except asyncio.CancelledError:
-                    self._record(selected, None)
                     raise
                 except Exception as error:
-                    self._record(selected, False)
+                    outcome.success, outcome.error = False, type(error).__name__
                     last_error = error
                 finally:
                     if not transferred:
-                        await self._close(model, iterator)
+                        try:
+                            await self._record(selected, outcome)
+                        finally:
+                            await self._close(model, iterator)
             if isinstance(last_error, ProtocolError):
                 raise last_error
             raise ProtocolError("上游调用失败或超时", code="upstream_error", status=502)
@@ -367,33 +417,46 @@ class LocalGateway:
         except Exception:
             return JSONResponse(error_payload("网关无法解析供应商或适配请求", "gateway_error"), 502)
 
-    async def _stream(self, first, first_delta, iterator, payload, identifier, created, outcome):
-        usage, finished = None, False
+    async def _stream(self, first, first_delta, iterator, payload, identifier, created, outcome, output):
+        finished = None
         try:
             event = partial(stream_event, identifier=identifier, model=payload.model, created=created)
+            if output:
+                yield output.event('created', response=output.response)
+                yield output.event('in_progress', response=output.response)
             chunk, delta = first, {"role": "assistant", **first_delta}
             while True:
                 reason = finish_reason(chunk)
-                if (current := usage_payload(chunk)) is not None:
-                    usage = current
-                if delta or reason:
+                if output:
+                    for data in output.add(delta):
+                        yield data
+                elif delta or reason:
                     yield event(delta, reason=None if finished else reason)
-                finished = finished or bool(reason)
+                finished = finished or reason
                 try:
                     chunk = await asyncio.wait_for(anext(iterator), self._STREAM_IDLE_TIMEOUT)
                 except StopAsyncIteration:
                     break
                 delta = message_payload(chunk, streaming=True)
-            if not finished:
-                yield event({}, reason="stop")
-            if payload.include_usage and usage is not None:
-                yield event({}, usage=usage)
-            yield "data: [DONE]\n\n"
-            outcome[0] = True
+                outcome.observe(delta, usage_payload(chunk))
+            if output:
+                for data in output.finish(outcome.usage, finished):
+                    yield data
+            else:
+                if not finished:
+                    yield event({}, reason="stop")
+                if payload.include_usage and outcome.usage is not None:
+                    yield event({}, usage=outcome.usage)
+                yield "data: [DONE]\n\n"
+            outcome.success = True
         except (asyncio.CancelledError, GeneratorExit):
-            outcome[0] = None
             raise
-        except Exception:
-            outcome[0] = False
-            yield f"data: {compact_json(error_payload('上游流在输出后中断', 'upstream_stream_error'))}\n\n"
-            yield "data: [DONE]\n\n"
+        except Exception as error:
+            outcome.success, outcome.error = False, type(error).__name__
+            failure = error_payload('上游流在输出后中断', 'upstream_stream_error')
+            if output:
+                output.response.update(status='failed', error=failure['error'])
+                yield output.event('failed', response=output.response)
+            else:
+                yield f'data: {compact_json(failure)}\n\n'
+                yield 'data: [DONE]\n\n'

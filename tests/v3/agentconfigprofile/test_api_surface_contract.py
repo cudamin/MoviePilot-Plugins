@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from . import test_plugin as regression
-from .test_forms import EXPECTED_DEFAULTS
+from .test_forms import EXPECTED_DEFAULTS, ONCE
 
 
 def test_api_routes_and_unauthorized_calls_remain_read_only(monkeypatch):
@@ -19,9 +19,10 @@ def test_api_routes_and_unauthorized_calls_remain_read_only(monkeypatch):
     by_path = {item["path"]: item for item in endpoints}
     assert len(by_path) == len(endpoints)
     actions = {
-        "(apikey: str)": "probe_all failover_now clear_log noop clear_discovery prune_offlist apply_global toggle_failover",
+        "(apikey: str)": "probe_all failover_now clear_log noop clear_discovery prune_offlist apply_global toggle_failover benchmark",
         "(mode: str, apikey: str)": "mode_view mode_activate",
-        "(pid: str, apikey: str)": "toggle_queue apply delete route_select stack_toggle stack_default",
+        "(pid: str, apikey: str)": "toggle_queue apply delete route_select stack_toggle stack_default favorite",
+        "(payload: dict, apikey: str)": "backup",
         "(model: str, apikey: str)": "stack_model",
         "(pid: str, dir: str, apikey: str)": "move",
         "(provider: str, model: str, apikey: str)": "add_model",
@@ -40,7 +41,8 @@ def test_api_routes_and_unauthorized_calls_remain_read_only(monkeypatch):
     for item in endpoints:
         endpoint = item["endpoint"]
         readonly = item["path"] in ("/set_page", "/noop")
-        assert item["methods"] == (["GET"] if readonly else ["GET", "POST"])
+        expected_methods = ["POST"] if item["path"] == "/backup" else (["GET"] if readonly else ["GET", "POST"])
+        assert item["methods"] == expected_methods
         assert endpoint.__name__ == "api_" + item["path"][1:]
         assert endpoint == getattr(plugin, endpoint.__name__)
         assert str(signature(endpoint)) == expected[item["path"]]
@@ -72,7 +74,7 @@ def test_reload_resets_failures_but_keeps_history_and_marks_interrupted_jobs(mon
         assert job["status"] == "error" and job["finished_at"] and "中断" in job["message"]
     assert p._g_job_interval == 0 and p._g_user_agent == "test-agent" and p._discover_api_key == "demo"
     form, defaults = p.get_form()
-    assert defaults == EXPECTED_DEFAULTS
+    assert defaults == {**EXPECTED_DEFAULTS, **ONCE}
     assert all(name in str(form) for name in ("fail_threshold", "test_timeout", "discover_limit"))
 
 

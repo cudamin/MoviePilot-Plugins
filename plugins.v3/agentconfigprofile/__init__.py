@@ -11,11 +11,13 @@ from app.sdk.logging import logger
 from app.sdk.plugin.base import _PluginBase
 from apscheduler.triggers.cron import CronTrigger
 
+from .catalog import CatalogMixin
 from .discovery import DiscoveryMixin
 from .failover import FailoverMixin
 from .health import HealthMixin
 from .modes import ModeMixin
 from .profiles import ProfileMixin
+from .usage import UsageMixin
 from .views import SOURCE_URL, ViewMixin
 
 _ACTIONS = {
@@ -28,16 +30,18 @@ _ACTIONS = {
     "discover": "探测端点可用模型", "import_discovered": "导入探测到的模型为模板", "add_model": "把单个模型加为模板",
     "clear_discovery": "清除探测结果", "normalize_names": "规范模板名称", "prune_offlist": "清理白名单外的探测模板",
     "apply_global": "应用全局参数到所有模板",
+    "favorite": "切换模板收藏", "benchmark": "并行测量队列延迟", "backup": "导出或预检、合并供应商配置",
 }
 
 
-class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, FailoverMixin, ViewMixin, _PluginBase):
+class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, FailoverMixin,
+                         CatalogMixin, UsageMixin, ViewMixin, _PluginBase):
     """管理智能助手供应商、探活与故障切换。"""
 
     plugin_name = "MP Switch"
     plugin_desc = f"参考CC Switch制作，仓库地址{SOURCE_URL}"
     plugin_icon = "agentresourceofficer.png"
-    plugin_version = "3.0.3"
+    plugin_version = "4.0.0"
     plugin_author = "tafei"
     author_url = "https://github.com/cudamin"
     plugin_repo_url = f"{author_url}/MoviePilot-Plugins"
@@ -54,8 +58,14 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
     _DEFAULTS = dict(enabled=False, include_credentials=True, notify=True, auto_failover=False, auto_recover=False,
                      takeover=True, discover_auto_import=True, discover_smart_match=True, apply_global=False,
                      discover_base_url="", discover_api_key="", discover_filter="", probe_prompt="请只回复 OK",
+                     discover_protocol="auto", route_strategy="priority", route_weights="", usage_prices="", route_benchmark=False,
                      fail_threshold=2, test_timeout=20, discover_limit=20,
                      **{key: default for key, (_, default) in ProfileMixin._GLOBAL_FIELDS.items()})
+    _ROUTE_OPTIONS = (("priority", "按队列顺序"), ("round_robin", "轮询"), ("weighted", "加权轮询"),
+                      ("latency", "低延迟优先"), ("least_conn", "最少连接"), ("cost", "低成本优先"), ("smart", "智能均衡"))
+    _BATCH_OPTIONS = (("none", "不操作"), ("add", "添加为模板"), ("apply", "应用单个模型"),
+                      ("favorite", "收藏"), ("unfavorite", "取消收藏"), ("enqueue", "加入队列"),
+                      ("dequeue", "移出队列"), ("probe", "探活所选模板"), ("delete", "删除所选模板"))
     _MINIMUM = {"fail_threshold": 1, "test_timeout": 5, "discover_limit": 0, "g_job_interval": 0}
     _LOG_MAX = 30
     _PAGE_SIZE = 15
@@ -107,7 +117,9 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
             field = self._GLOBAL_FIELDS.get(key)
             inherited = getattr(settings, field[0], default) if field else default
             value = config.get(key, inherited)
-            if isinstance(default, bool):
+            if key == "route_benchmark":
+                value = value is True
+            elif isinstance(default, bool):
                 value = bool(value)
             elif key in self._MINIMUM:
                 value = max(self._MINIMUM[key], self._to_int(value, self._to_int(inherited, default)))
@@ -120,6 +132,10 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
                 value = self._identity_text(value) or default
             setattr(self, f"_{key}", value)
         self._check_cron = self._valid_cron(config.get("check_cron"))
+        if self._route_strategy not in dict(self._ROUTE_OPTIONS):
+            self._route_strategy = "priority"
+        if self._discover_protocol not in dict(self._PROTOCOL_OPTIONS):
+            self._discover_protocol = "auto"
         providers = config.get("discover_providers") or []
         if isinstance(providers, str):
             providers = [p.strip() for p in providers.split(",")]
@@ -136,11 +152,34 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
     def _save_persistent_config(self, action_message: str = ""):
         current = self.get_config() or {}
         keys = (*self._DEFAULTS, "check_cron", "discover_providers")
-        payload = {key: getattr(self, f"_{key}") for key in keys}
+        payload = {key: getattr(self, f"_{key}", self._DEFAULTS.get(key)) for key in keys}
         payload.update(_active_tab=self._active_tab, whitelist=", ".join(self._whitelist), action="none", new_profile_name="",
                        last_action_message=action_message or current.get("last_action_message") or "",
                        last_action_at=self._now() if action_message else current.get("last_action_at") or "")
-        self.update_config(payload)
+        if self.update_config(payload) is False:
+            raise RuntimeError("插件设置未能写入，已中止本次操作")
+
+    def _run_form_action(self, action, config):
+        """同一次保存只执行一个动作，删除、导入和回滚各自要求明确确认。"""
+        batch = self._identity_text(config.get("batch_action")) or "none"
+        transfer = self._identity_text(config.get("backup_action")) or "none"
+        if sum(name not in ("", "none") for name in (action, batch, transfer)) > 1:
+            raise ValueError("一次只能执行一个动作，请分开保存")
+        if batch != "none":
+            return self._catalog_batch(batch, config.get("batch_selection"), confirmed=config.get("batch_confirm") is True)
+        if transfer == "import":
+            return self._import_profiles(config.get("backup_input") or "", confirm=config.get("backup_confirm") is True)
+        if transfer == "restore":
+            return self._restore_profiles(config.get("backup_version") or "", confirm=config.get("backup_confirm") is True)
+        if action == "save":
+            return self._do_save(self._identity_text(config.get("new_profile_name")))
+        if action == "discover":
+            return self._start_discovery()
+        if action == "apply_global":
+            return self._apply_global_options()
+        if action == "onboard":
+            return self._onboard(config)
+        return ""
 
     def init_plugin(self, config: dict = None):
         # 宿主会在同一实例上重载。旧任务和新任务共用锁，以代次和停止事件隔离结果。
@@ -151,8 +190,14 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
             self._circuits = {}
             config = self._migrate_legacy_id(config or {})
             self._read_config(config)
+            self._bind_discovery_key()
             self._runtime = self._load_runtime()
             self._takeover_pending = False
+            # 宿主会先保存整份表单。重建网关或执行操作之前即清除一次性输入，避免重载重放。
+            if any(config.get(k) not in (None, "", "none", False, []) for k in (
+                    "action", "batch_action", "backup_action", "batch_selection", "backup_input", "onboard_key",
+                    "backup_confirm", "batch_confirm")):
+                self._save_persistent_config()
         self._init_modes()
         with self._lock:
             self._mark_interrupted_states()
@@ -161,14 +206,11 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
         action = self._identity_text(config.get("action"))
         message = ""
         try:
-            if action == "save":
-                message = self._do_save(self._identity_text(config.get("new_profile_name")))
-            elif action == "discover":
-                message = self._start_discovery()
-            elif action == "apply_global":
-                message = self._apply_global_options()
+            message = self._run_form_action(action, config)
         except Exception as err:
             message = f"操作失败：{self._sanitize(err)}"
+            if key := self._identity_text(config.get("onboard_key")):
+                message = message.replace(key, "***")
             logger.error(f"{self.plugin_name}：{message}")
         if self._apply_global and action != "apply_global":
             try:
@@ -268,11 +310,26 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
         if not self._auto_failover or not self._check_cron or not self._failover_allowed():
             return []
         return [{"id": "agentconfigprofile_health_check", "name": "智能助手配置探活与自动切换",
-                 "trigger": CronTrigger.from_crontab(self._check_cron), "func": self.health_check_job, "kwargs": {}}]
+                 "trigger": CronTrigger.from_crontab(self._check_cron), "func": self._scheduled_check, "kwargs": {}}]
+
+    def _scheduled_check(self):
+        """沿用原检查计划，仅明确开启后才额外探测路由队列中的其他供应商。"""
+        if not getattr(self, "_route_benchmark", False) or self._mode_active() != "route":
+            return self.health_check_job()
+        with self._lock:
+            if not self._failover_allowed():
+                return "自动切换已停止"
+            generation, revision = self._generation, self.gateway_mode_revision()
+            current = self._mode_state()["route_id"]
+        message = self.health_check_job()
+        if self._failover_allowed(generation=generation, revision=revision) and self._mode_active() == "route":
+            self._start_route_benchmark(exclude=current, revision=revision, generation=generation)
+        return message
 
     def get_api(self) -> list[dict]:
+        methods = {"set_page": ["GET"], "noop": ["GET"], "backup": ["POST"]}
         return [{"path": f"/{name}", "endpoint": getattr(self, f"api_{name}"), "summary": title,
-                 "methods": ["GET"] if name in ("set_page", "noop") else ["GET", "POST"]}
+                 "methods": methods.get(name, ["GET", "POST"])}
                 for name, title in _ACTIONS.items()]
 
     def stop_service(self):
@@ -444,6 +501,32 @@ class agentconfigprofile(ModeMixin, ProfileMixin, HealthMixin, DiscoveryMixin, F
 
     def api_toggle_queue(self, pid: str, apikey: str):
         return self._api_run(apikey, self._toggle_queue, pid)
+
+    def api_favorite(self, pid: str, apikey: str):
+        return self._api_run(apikey, self._toggle_favorite, pid)
+
+    def api_benchmark(self, apikey: str):
+        return self._api_run(apikey, self._start_route_benchmark)
+
+    def api_backup(self, payload: dict, apikey: str):
+        """密码与备份只从 POST 请求体读取，避免经由 MoviePilot 配置或查询参数传递。"""
+        if apikey != settings.API_TOKEN:
+            return Response(success=False, message="认证失败")
+        try:
+            password = payload.get("password", "")
+            if not isinstance(password, str) or len(password) > 1024:
+                raise ValueError("备份密码格式错误")
+            if payload.get("action") == "export":
+                document = self._export_profiles(password, ids=payload.get("ids"))
+                return Response(success=True, message="已导出脱敏模板", data={"json": document})
+            if payload.get("action") == "import":
+                message = self._import_profiles(payload.get("json", ""), password, confirm=payload.get("confirm") is True)
+                return Response(success=True, message=message)
+            raise ValueError("请选择 export 或 import")
+        except ValueError as err:
+            return Response(success=False, message=self._sanitize(err)[:150])
+        except Exception:
+            return Response(success=False, message="备份处理失败，请检查数据格式或存储状态")
 
     def api_apply(self, pid: str, apikey: str):
         return self._api_run(apikey, self._do_apply, pid, "手动切换")

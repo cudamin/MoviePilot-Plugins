@@ -20,7 +20,11 @@ EXPECTED_DEFAULTS = {
     "g_api_protocol": "auto", "g_web_search_mode": "local", "g_user_agent": "", "g_job_interval": 0,
     "g_image_input": True, "g_audio_input": False, "g_audio_output": False,
     "g_retry_transfer": False, "g_ai_recommend": False, "action": "none", "new_profile_name": "",
+    "discover_protocol": "auto", "route_strategy": "priority", "route_weights": "", "usage_prices": "", "route_benchmark": False,
 }
+ONCE = {"onboard_preset": "openai", "onboard_key": "", "onboard_model": "", "batch_selection": [],
+        "batch_action": "none", "batch_confirm": False, "backup_input": "", "backup_version": "",
+        "backup_confirm": False, "backup_action": "none"}
 
 
 def _nodes(nodes):
@@ -35,9 +39,9 @@ def _form():
 
 def test_rebuilt_form_keeps_all_legacy_defaults_and_model_keys():
     form, defaults = _form()
-    assert defaults == EXPECTED_DEFAULTS
+    assert defaults == {**EXPECTED_DEFAULTS, **ONCE}
     models = Counter(node.get("props", {}).get("model") for node in _nodes(form))
-    for key in EXPECTED_DEFAULTS:
+    for key in defaults:
         assert models[key] == (2 if key == "_active_tab" else 1)
 
 
@@ -55,7 +59,11 @@ def test_form_preserves_protocol_and_action_value_contracts():
     form, _defaults = _form()
     inputs = {node["props"]["model"]: node["props"] for node in _nodes(form)
               if node.get("props", {}).get("model") not in {None, "_active_tab"}}
-    assert [item["value"] for item in inputs["action"]["items"]] == ["none", "save", "discover"]
+    assert [item["value"] for item in inputs["action"]["items"]] == ["none", "save", "discover", "onboard"]
+    assert len(inputs["onboard_preset"]["items"]) >= 30
+    assert inputs["onboard_key"]["type"] == "password"
+    assert [item["value"] for item in inputs["route_strategy"]["items"]] == [
+        "priority", "round_robin", "weighted", "latency", "least_conn", "cost", "smart"]
     assert [item["value"] for item in inputs["discover_providers"]["items"]] == list(agentconfigprofile._DISCOVER_PROVIDERS)
     assert inputs["discover_providers"]["multiple"] is True
     assert [item["value"] for item in inputs["g_api_protocol"]["items"]] == ["auto", "chat_completions", "responses"]

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from app.sdk.logging import logger
 
 from .circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitState
+from .protocols import normalize_upstream
 
 
 class HealthMixin:
@@ -88,7 +89,12 @@ class HealthMixin:
                 detail = "" if compatible else "（模板端点与当前配置不一致，已拒绝复用当前密钥）"
                 return False, f"未配置 API Key{detail}", 0
 
-        kwargs = {arg: llm[key] for key, arg in self._PROBE_ARG_MAP.items() if key in llm}
+        # 先按配置原址核对凭据，再与网关共用协议、地址和厂商限制。
+        try:
+            upstream = normalize_upstream(llm)
+        except ValueError as error:
+            return False, str(error), 0
+        kwargs = {arg: upstream[key] for key, arg in self._PROBE_ARG_MAP.items() if key in upstream}
         kwargs.update(prompt=self._probe_prompt, timeout=self._test_timeout)
         if api_key:
             kwargs["api_key"] = api_key
@@ -113,34 +119,47 @@ class HealthMixin:
         health.update(status="ok" if ok else "fail", checked_at=self._now(), message=self._sanitize(message),
                       duration_ms=duration, fail_count=0 if ok else self._to_int(health.get("fail_count"), 0) + 1)
 
-    def _probe_profile(self, profile_id: str, generation=None, stop_event=None) -> tuple[bool, str]:
+    def _probe_profile(self, profile_id: str, generation=None, stop_event=None, *,
+                       expected_fingerprint=None) -> tuple[bool, str]:
         with self._lock:
+            if generation is None:
+                generation = self._generation
             profile = self._find_by_id(self._load_profiles(), profile_id)
             if not profile:
                 return False, "模板不存在"
             llm = self._effective_llm(self._profile_llm(profile))
             fingerprint = self._fingerprint(llm)
+            if expected_fingerprint is not None and fingerprint != expected_fingerprint:
+                return False, "模板已变更，已跳过探活"
             name = profile.get("name") or profile_id
         with self._probe_permit(llm, "该配置", generation, stop_event) as (_, result, outcome):
             ok, message, duration = result
             if ok is None:
                 return False, message
             with self._lock:
+                if self._is_cancelled(generation, stop_event):
+                    return False, "探活任务已停止"
                 profiles = self._load_profiles()
                 profile = self._find_by_id(profiles, profile_id)
                 if not profile or self._fingerprint(self._effective_llm(self._profile_llm(profile))) != fingerprint:
                     return False, f"模板 [{name}] 在探活期间已变更或删除，本次结果已忽略"
                 self._record_profile_health(profile, ok, message, duration)
                 self._save_profiles(profiles)
+                self._route_sample({"id": profile_id, "llm": llm, "_route_generation": generation}, ok, duration)
                 outcome.append(ok)
         text = f"模板 [{name}] 探活{'成功' if ok else '失败'}：{message}"
         logger.info(f"{self.plugin_name}：{text}")
         return ok, text
 
     def _probe_current(self, generation=None, stop_event=None) -> tuple[bool, str, int]:
+        # 手动探活也绑定发起时的代次。读取生效配置会取应用锁，不能持状态锁读取。
+        if generation is None:
+            generation = self._generation
         llm = self._current_llm_config()
         fingerprint = self._fingerprint(llm)
         with self._lock:
+            if self._is_cancelled(generation, stop_event):
+                return False, "探活任务已停止", 0
             endpoint = self._runtime.get("fail_endpoint")
             if endpoint != fingerprint and (endpoint or self._to_int(self._runtime.get("fail_count"), 0)):
                 self._runtime.update(fail_count=0, fail_endpoint="")
@@ -156,6 +175,8 @@ class HealthMixin:
         # 半开探测成功时同步模板，但熔断器关闭后才清除当前配置的失败记录。
         recovered = ok and circuit.get_state() == CircuitState.CLOSED
         with self._lock:
+            if self._is_cancelled(generation, stop_event):
+                return False, "探活任务已停止", duration
             runtime = self._runtime
             runtime.update(last_check_at=self._now(), last_check_ok=recovered,
                            last_check_message=message, last_check_duration=duration)
@@ -171,6 +192,8 @@ class HealthMixin:
             matches = [p for p in profiles if self._profile_is_active(p, latest)]
             for profile in matches:
                 self._record_profile_health(profile, ok, message, duration)
+                if self._mode_active() == "route" and profile.get("id") == self._mode_state()["route_id"]:
+                    self._route_sample({"id": profile["id"], "llm": latest, "_route_generation": generation}, ok, duration)
             if matches:
                 self._save_profiles(profiles)
             self._save_runtime()
