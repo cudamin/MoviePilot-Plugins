@@ -42,7 +42,7 @@ class SpaceCleaner(_PluginBase):
     plugin_name = "空间清理&AniBT洗版"
     plugin_desc = "剩余空间不足时自动删除已观看资源（优先删除最早看完/标记的资源，电视剧按整理记录中该季最后一集看完即删整季，含辅种及同集/同片的不同版本，删种后一并删除媒体库文件及其所在目录）；AniBT/RSS 洗版下载自动跳过已看完剧集：AniBT 源优先用 RSS 链接里的 bgmId 与 episode 锁定番剧与集号，识别失败时依次由 AniBT 识别补强、智能助手接管识别并自动写入自定义识别词；识别集号比播放缓存中该季最新集数大出阈值时视为识别异常，自动跳过下载（开启智能助手后先由智能助手复核）。"
     plugin_icon = "delete.png"
-    plugin_version = "5.8.3"
+    plugin_version = "5.8.4"
     plugin_label = "系统工具"
     plugin_author = "tafei"
     author_url = "https://github.com/cudamin"
@@ -2503,6 +2503,19 @@ class SpaceCleaner(_PluginBase):
             logger.info(f"SC 共 {len(units)} 个删除单元满足条件，按优先标记与时间排序")
             return units
 
+    @staticmethod
+    def _matches_remote_path(storage: str, expected: str, actual: str) -> bool:
+        """只兼容 Windows rclone 严格查询拼出的反斜杠父目录和正斜杠文件名。"""
+        if actual == expected:
+            return True
+        if os.sep != "\\" or not expected.startswith("/") or "\\" in expected:
+            return False
+        if any(part in ("", ".", "..") for part in expected[1:].split("/")):
+            return False
+        parent, _, name = expected.rpartition("/")
+        return (actual == (parent or "/").replace("/", "\\") + "/" + name
+                and StorageHelper().get_storage_type(storage) == "rclone")
+
     @classmethod
     def _verified_remote_fileitem(cls, expected: schemas.FileItem, storage_chain,
                                   references: dict[str, str]) -> schemas.FileItem | None:
@@ -2514,7 +2527,7 @@ class SpaceCleaner(_PluginBase):
         if current is None:
             return None
         if (not current.storage or references.get(current.storage, current.storage) != storage
-                or current.path != expected.path):
+                or not cls._matches_remote_path(storage, expected.path, current.path)):
             raise DeletionPlanError("远端存储实例或文件路径已变化")
         if current.type not in ("file", "dir") or (expected.type and current.type != expected.type):
             raise DeletionPlanError("远端文件类型无法确认或已变化")
@@ -2523,7 +2536,7 @@ class SpaceCleaner(_PluginBase):
             if value not in (None, "") and value != getattr(current, field):
                 raise DeletionPlanError(f"远端文件身份字段 {field} 缺失或已变化")
         # 目录探测和精确删除也必须使用稳定 ID，不把旧别名重新交给宿主解析。
-        current = current.model_copy(update={"storage": storage})
+        current = current.model_copy(update={"storage": storage, "path": expected.path})
         if current.type == "dir" and (expected.type != "dir" or storage_chain.is_bluray_folder(current) is not True):
             raise DeletionPlanError("无法确认远端目录属于单个蓝光资源")
         return current

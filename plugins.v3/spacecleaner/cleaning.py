@@ -249,8 +249,9 @@ class CleaningPlanner:
         storage = (cls.record_value(fileitem, "storage")
                    or cls.record_value(record, f"{side}_storage") or "local")
         storage = str(storage)
+        # 共享引用检查取保守并集，不能因宿主混用分隔符而漏掉其他记录。实际删除另行严格核验。
         normalized = (os.path.normcase(os.path.normpath(str(path))) if storage == "local"
-                      else posixpath.normpath(str(path)))
+                      else posixpath.normpath(re.sub(r"[/\\]+", "/", str(path))))
         return storage, normalized
 
     @classmethod

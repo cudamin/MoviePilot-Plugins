@@ -44,8 +44,8 @@ def test_market_metadata_matches_plugin_version():
     repository = Path(__file__).resolve().parents[3]
     metadata = json.loads((repository / "package.v3.json").read_text(encoding="utf-8"))["SpaceCleaner"]
     readme = (repository / "plugins.v3/spacecleaner/README.md").read_text(encoding="utf-8")
-    assert SpaceCleaner.plugin_version == metadata["version"] == "5.8.3"
-    assert "v5.8.3" in metadata["history"]
+    assert SpaceCleaner.plugin_version == metadata["version"] == "5.8.4"
+    assert "v5.8.4" in metadata["history"]
     assert f"MoviePilot V3 插件 {metadata['version']}" in readme
 
 

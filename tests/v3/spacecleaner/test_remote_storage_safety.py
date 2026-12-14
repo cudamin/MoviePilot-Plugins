@@ -1,6 +1,7 @@
 """远端存储身份核验必须先于删除单元的所有副作用。"""
 from __future__ import annotations
 
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -81,6 +82,58 @@ def test_remote_identity_drift_preflight_preserves_whole_unit(deletion, monkeypa
     chain.remove_torrents.assert_not_called()
     storage.delete_file.assert_not_called()
     assert source.exists() and target.exists() and remaining() == 1 and plugin._pb
+
+
+@pytest.mark.parametrize('provider,returned,allowed', [
+    ('rclone', r'\library\Shows/Fixture.mkv', True),
+    ('rclone', r'\library\shows/Fixture.mkv', False),
+    ('rclone', r'\library\Shows/fixture.mkv', False),
+    ('rclone', r'\other\Shows/Fixture.mkv', False),
+    ('rclone', r'\library\Shows/../Fixture.mkv', False),
+    ('rclone', r'\library\Shows/Fixture.mkv/', False),
+    ('u115', r'\library\Shows/Fixture.mkv', False),
+])
+def test_windows_rclone_strict_query_path(deletion, monkeypatch, provider, returned, allowed):
+    """Windows 严格查询使用本地格式父目录，保留大小写及文件名核验。"""
+    plugin, unit, index, source, _, storage, remaining = deletion
+    remote = dict(storage='stable', path='/library/Shows/Fixture.mkv', type='file', size=6, modify_time=100)
+    _persist_remote_destination(unit, remote)
+    monkeypatch.setattr(os, 'sep', '\\')
+    monkeypatch.setattr(StorageHelper, 'get_storage_type', lambda self, key: provider if key == 'stable' else '')
+    storage.get_file_item_strict.return_value = schemas.FileItem(**(remote | {'path': returned}))
+    storage.delete_file.return_value = True
+    result, chain = _run_deletion(plugin, unit, index)
+    assert result is allowed
+    assert chain.remove_torrents.call_count == storage.delete_file.call_count == int(allowed)
+    assert source.exists() is not allowed and remaining() == int(not allowed)
+    if allowed:
+        assert storage.delete_file.call_args.args[0].path == remote['path']
+
+
+@pytest.mark.parametrize('parent', ['/library', ''])
+def test_windows_rclone_shared_reference_mixed_separators(deletion, monkeypatch, parent):
+    """同账号其他记录以反斜杠引用成品时必须在查询或删种前保留整单。"""
+    plugin, unit, index, source, _, storage, remaining = deletion
+    remote = dict(storage='stable', path=parent + '/Fixture.mkv', type='file')
+    _persist_remote_destination(unit, remote)
+    monkeypatch.setattr(StorageHelper, 'get_storage_references', lambda: {'rclone':'stable','stable':'stable'})
+    storage.get_file_item_strict.return_value = schemas.FileItem(**remote)
+    storage.delete_file.return_value = True
+    with ScopedSession() as db:
+        mixed = (parent or '/').replace('/', '\\') + '/Fixture.mkv'
+        other = TransferHistory(src=mixed, src_storage='rclone', status=False)
+        db.add(other)
+        db.commit()
+        other_id = other.id
+    try:
+        result, chain = _run_deletion(plugin, unit, index)
+        assert not result and source.exists() and remaining() == 1
+        chain.remove_torrents.assert_not_called()
+        storage.delete_file.assert_not_called()
+    finally:
+        with ScopedSession() as db:
+            db.query(TransferHistory).filter_by(id=other_id).delete()
+            db.commit()
 
 
 def test_remote_query_failure_preflight_preserves_whole_unit(deletion, monkeypatch):
