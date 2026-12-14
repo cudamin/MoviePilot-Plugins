@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,16 @@ def _plugin():
     plugin._all_torrents_cache_time = 0
     plugin._rss_ai_add_words = True
     return plugin
+
+
+def test_market_metadata_matches_plugin_version():
+    """V3 发布清单、源码和操作说明共用同一插件版本。"""
+    repository = Path(__file__).resolve().parents[3]
+    metadata = json.loads((repository / "package.v3.json").read_text(encoding="utf-8"))["SpaceCleaner"]
+    readme = (repository / "plugins.v3/spacecleaner/README.md").read_text(encoding="utf-8")
+    assert SpaceCleaner.plugin_version == metadata["version"] == "5.8.3"
+    assert "v5.8.3" in metadata["history"]
+    assert f"MoviePilot V3 插件 {metadata['version']}" in readme
 
 
 # ---------- P0：合集/跨季包不再盲删文件 ----------
@@ -135,6 +146,9 @@ class _FakeQuery:
     def all(self):
         end = self._offset + self._limit if self._limit is not None else None
         return list(self._records[self._offset:end])
+
+    def yield_per(self, _batch_size):
+        return iter(self.all())
 
 
 class _FakeSession:

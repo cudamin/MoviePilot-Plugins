@@ -1,12 +1,15 @@
 """RSS 规则选择、取消及 TMDB 动态清单缓存的离线回归测试。"""
 from __future__ import annotations
 
+import json
 import threading
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from app.plugins import spacecleaner as plugin_module
+from app.schemas.rule import FilterRuleGroup
 from app.schemas.types import MediaSource, MediaType
 from app.sdk.media import MediaInfo, MetaInfo
 
@@ -33,6 +36,9 @@ def rss_plugin(monkeypatch):
     plugin._rss_ntf = plugin._rss_ai_identify = plugin._rss_proxy_retry = False
     plugin._rss_wash_mode = True
     plugin._rss_rule_group = "1080p-only"
+    # 在宿主选组阶段提供与下方过滤器替身同名的通用规则，保留真实适用范围判断。
+    groups = [FilterRuleGroup(name=plugin._rss_rule_group, rule_string="1080P")]
+    monkeypatch.setattr(plugin_module.RuleHelper, "get_rule_groups", staticmethod(lambda: groups))
     plugin._rss_dl = plugin._rss_save_path = ""
     plugin._rss_busy = False
     plugin._rss_anibt_packs = {}
@@ -76,6 +82,101 @@ def _rule_chain(plugin, before_return=lambda: None):
     plugin._get_chain = lambda: SimpleNamespace(filter_torrents=filter_torrents)
 
 
+@pytest.mark.parametrize("title, add_words", [("青之箱 S01E07", True), ("けいおん S01E07", False)])
+def test_ai_identity_requires_original_title(rss_plugin, title, add_words):
+    """新识别词改写的标题和无法匹配的假名都不能为错误的 TMDB 结果背书。"""
+    plugin, _, _ = rss_plugin
+    plugin._rss_ai_identify = True
+    plugin._rss_ai_add_words = add_words
+    plugin._rss_ai_failed = {}
+    plugin._current_custom_words = list
+    guess = dict(title="华氏风云", tmdb_id=258780, media_type="tv", season=1, episode=7)
+    plugin._rss_ai_ask = lambda prompt: json.dumps(guess)
+    media = SimpleNamespace(title="华氏风云", tmdb_id=258780, type=MediaType.TV, year="2024")
+    plugin._rss_ai_recognize_media = Mock(return_value=media)
+    plugin._rss_ai_save_word = Mock(return_value=True)
+    plugin._save_api_success_cache = Mock()
+    plugin._drop_api_negative_cache_by_title = Mock()
+    result = plugin._rss_ai_fallback({"title": title}, title, "识别失败")
+    assert result == (None, None, "")
+    plugin._rss_ai_save_word.assert_not_called()
+    plugin._save_api_success_cache.assert_not_called()
+    plugin._drop_api_negative_cache_by_title.assert_not_called()
+
+
+def test_name_match_requires_evidence_and_allows_unicode_aliases(rss_plugin):
+    plugin, _, _ = rss_plugin
+    media = SimpleNamespace(title="轻音少女", original_name="けいおん！", names=["K-On!"])
+    assert plugin._media_name_matches("けいおん", media)
+    assert plugin._media_name_matches("K ON", media)
+    assert not plugin._media_name_matches("...", media)
+    assert not plugin._media_name_matches("", media)
+
+
+def test_confirmed_ai_alias_can_save_word_and_success(rss_plugin):
+    plugin, data, _ = rss_plugin
+    plugin._rss_ai_identify = True
+    plugin._rss_ai_failed = {}
+    plugin._current_custom_words = list
+    plugin._api_recognize_cache = []
+    plugin._api_recognize_success_cache = []
+    plugin._rss_ai_ask = lambda prompt: json.dumps(
+        dict(title="轻音少女", media_type="tv", tmdb_id=123, season=1, episode=7))
+    media = SimpleNamespace(title="轻音少女", original_name="けいおん！", tmdb_id=123, type=MediaType.TV, year="2009")
+    plugin._rss_ai_recognize_media = Mock(return_value=media)
+    plugin._rss_ai_save_word = Mock(return_value=True)
+    title = "けいおん S01E07"
+    result, meta, _ = plugin._rss_ai_fallback({"title": title}, title, "识别失败")
+    assert result is media and meta.begin_episode == 7
+    plugin._rss_ai_save_word.assert_called_once()
+    assert data["api_recognize_success_cache"][0]["tmdb_id"] == 123
+
+
+def test_ai_budget_defers_only_unattempted_items(rss_plugin):
+    plugin, data, _ = rss_plugin
+    plugin._rss_ai_identify = True
+    plugin._rss_sources = lambda: [("mock://feed", False)]
+    plugin._rss_parse = lambda url: [
+        {"title": "Alpha S01E01", "enclosure": "magnet:first"},
+        {"title": "Beta S01E01", "link": "magnet:second"},
+    ]
+    plugin._rss_id = plugin._rss_anibt_fallback = lambda *args: (None, None, "")
+    plugin._rss_ai_ask = Mock(return_value="{}")
+    plugin._rss_run()
+    assert plugin._rss_ai_ask.call_count == 1
+    assert data["rss_seen"] == ["magnet:first"]
+    plugin._rss_run()
+    assert plugin._rss_ai_ask.call_count == 2
+    assert "Beta S01E01" in plugin._rss_ai_ask.call_args.args[0]
+    assert data["rss_seen"] == ["magnet:first", "magnet:second"]
+    assert not plugin._rss_fail
+
+
+@pytest.mark.parametrize("wash", [True, False])
+@pytest.mark.parametrize("outage", [RuntimeError("rule service offline"), None])
+def test_rule_error_blocks_submission_until_rechecked(rss_plugin, monkeypatch, wash, outage):
+    plugin, data, _ = rss_plugin
+    plugin._rss_wash_mode = wash
+    plugin._rss_sources = lambda: [("mock://feed", False)]
+    plugin._rss_parse = lambda url: [{"title": "Show.S01E01.720p", "enclosure": "magnet:720p"}]
+    rule = Mock(side_effect=[outage, []])
+    plugin._get_chain = lambda: SimpleNamespace(filter_torrents=rule)
+    submitted = _mock_download(monkeypatch, iter([("hash", None)]))
+    plugin._rss_dl = "mock-qb"
+    downloader = Mock()
+    downloader.add_torrent.return_value = (True, ["hash"])
+    helper = SimpleNamespace(get_service=lambda **kwargs: SimpleNamespace(instance=downloader))
+    monkeypatch.setattr(plugin_module, "DownloaderHelper", lambda: helper)
+    plugin._rss_run()
+    assert rule.call_count == 1
+    assert not submitted and not downloader.add_torrent.called
+    assert not data["rss_seen"] and not plugin._rss_fail
+    plugin._rss_run()
+    assert rule.call_count == 2
+    assert not submitted and not downloader.add_torrent.called
+    assert data["rss_seen"] == ["magnet:720p"] and not plugin._rss_fail
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_rule_filter_precedes_episode_version_selection(rss_plugin, monkeypatch, reverse):
     """更早发布的违规版本不能挤掉合格版本，也不应记成下载失败。"""
@@ -107,6 +208,56 @@ def test_real_download_failure_remains_retryable(rss_plugin, monkeypatch):
     assert submitted == ["Show.S01E01.1080p", "Show.S01E01.1080p"]
     assert plugin._rss_fail == {}
     assert plugin._rss_washed == {"123:S01E01": "Show"}
+
+
+@pytest.mark.parametrize("wash", [False, True])
+def test_duplicate_feeds_consume_one_retry_per_refresh(rss_plugin, wash):
+    plugin, data, _ = rss_plugin
+    plugin._rss_wash_mode = wash
+    plugin._rss_sources = lambda: [("mock://a", False), ("mock://b", False)]
+    plugin._rss_parse = lambda url: [{"title": "Show.S01E01.1080p", "link": "same"}] * 2
+    plugin._rss_rule_pass = Mock(side_effect=[None, True, True, True])
+    submit = plugin._rss_add_direct = plugin._rss_dl_add = Mock(return_value=False)
+    plugin._rss_run()
+    assert plugin._rss_rule_pass.call_count == 1 and not submit.called
+    assert not data["rss_seen"] and not plugin._rss_fail
+    for attempt in (1, 2, 3, 3):
+        plugin._rss_run()
+        assert submit.call_count == attempt
+        assert data["rss_fail_count"] == {"same": attempt}
+        assert data["rss_seen"] == (["same"] if attempt == 3 else [])
+        assert not data["rss_washed"]
+
+
+@pytest.mark.parametrize("wash", [False, True])
+def test_success_survives_reporting_failure_and_reload(rss_plugin, wash):
+    plugin, data, _ = rss_plugin
+    data["rss_fail_count"] = {"same": 1}
+    plugin._rss_wash_mode = wash
+    plugin._rss_sources = lambda: [("mock://a", False)]
+    plugin._rss_parse = lambda url: [{"title": "Show.S01E01.1080p", "enclosure": "same"}]
+    plugin._rss_rule_pass = Mock(return_value=True)
+    submit = plugin._rss_add_direct = plugin._rss_dl_add = Mock(return_value=True)
+    plugin._rss_ntf = True
+    plugin.post_message = Mock(side_effect=RuntimeError("notify offline"))
+    plugin._rss_run()
+    plugin._rss_run()
+    assert submit.call_count == 1 and plugin.post_message.call_count == 1
+    assert data["rss_seen"] == ["same"] and data["rss_fail_count"] == {}
+    assert data["rss_washed"] == ({"123:S01E01": "Show"} if wash else {})
+
+
+@pytest.mark.parametrize("legacy", [["123:S1E1"], [{"k": "123:S1E01", "t": "Show"}], {"123:S01E1": "Show"}])
+def test_legacy_washed_slot_prevents_duplicate_submission(rss_plugin, legacy):
+    plugin, data, _ = rss_plugin
+    data["rss_washed"] = legacy
+    plugin._rss_sources = lambda: [("mock://a", False)]
+    plugin._rss_parse = lambda url: [{"title": "Show.S01E01.1080p", "enclosure": "new"}]
+    plugin._rss_rule_pass = Mock(return_value=True)
+    plugin._rss_dl_add = Mock(return_value=True)
+    plugin._rss_run()
+    plugin._rss_dl_add.assert_not_called()
+    assert data["rss_seen"] == ["new"]
 
 
 def test_stop_during_collection_prevents_download(rss_plugin, monkeypatch):
@@ -203,7 +354,7 @@ def test_plain_rss_stop_during_parse_does_not_add(rss_plugin):
         return [{"title": "Show.S01E01.1080p", "enclosure": "magnet:allowed"}]
 
     plugin._rss_parse = parse
-    plugin._rss_add_direct = lambda item: submitted.append(item["title"]) or True
+    plugin._rss_add_direct = lambda item, **kwargs: submitted.append(item["title"]) or True
     plugin._rss_proc("mock://feed")
     assert submitted == []
     assert plugin._rss_fail == {}
@@ -218,7 +369,9 @@ def test_plain_rss_cancellation_is_not_download_failure(rss_plugin):
     ]
     attempted = []
 
-    def cancel_add(item):
+    _rule_chain(plugin)
+
+    def cancel_add(item, **kwargs):
         attempted.append(item["title"])
         plugin._stop_event.set()
         return False

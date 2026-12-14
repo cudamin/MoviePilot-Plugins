@@ -2,13 +2,15 @@
 SpaceCleaner: 空间清理 + AniBT/RSS 洗版下载，共用播放进度缓存。
 """
 import asyncio
+import hashlib
 import json
 import os
-import posixpath
 import re
 import shutil
 import threading
 import time
+from collections.abc import Sequence
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
@@ -29,35 +31,18 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.media import Context, MediaInfo, MetaInfo, TorrentInfo
 from app.sdk.network import RequestUtils, RssHelper
-from app.sdk.services import DownloaderHelper, RuleHelper
+from app.sdk.services import DownloaderHelper, RuleHelper, StorageHelper
 from app.sdk.utilities import SystemUtils
 
-
-class RawTorrent:
-    """从下载器原生接口取到的轻量种子对象，只保留删种与索引需要的字段。
-
-    MoviePilot 统一接口 list_torrents 会对每个种子执行一次 MetaInfo 名称识别
-    （要过全部自定义识别词），几百个种子即可占满一个 CPU 核数十秒。删除阶段
-    只需要 hash / 名称 / 体积 / 路径 / 所属下载器，因此直接读原始数据即可。
-    """
-    __slots__ = ("hash", "name", "size", "save_path", "content_path", "path", "downloader")
-
-    def __init__(self, torrent_hash: str, name: str, size: int,
-                 save_path: str = "", content_path: str = "", downloader: str = ""):
-        self.hash = torrent_hash
-        self.name = name
-        self.size = size
-        self.save_path = save_path
-        self.content_path = content_path
-        self.path = content_path
-        self.downloader = downloader
-
+from .cleaning import CleaningPlanner, DeletionPlanError, RawTorrent
+from .playback import PlaybackKey, PlaybackKind, playback_progress
+from .rss_state import RssOutcome, RssState
 
 class SpaceCleaner(_PluginBase):
     plugin_name = "空间清理&AniBT洗版"
     plugin_desc = "剩余空间不足时自动删除已观看资源（优先删除最早看完/标记的资源，电视剧按整理记录中该季最后一集看完即删整季，含辅种及同集/同片的不同版本，删种后一并删除媒体库文件及其所在目录）；AniBT/RSS 洗版下载自动跳过已看完剧集：AniBT 源优先用 RSS 链接里的 bgmId 与 episode 锁定番剧与集号，识别失败时依次由 AniBT 识别补强、智能助手接管识别并自动写入自定义识别词；识别集号比播放缓存中该季最新集数大出阈值时视为识别异常，自动跳过下载（开启智能助手后先由智能助手复核）。"
     plugin_icon = "delete.png"
-    plugin_version = "5.8.0"
+    plugin_version = "5.8.3"
     plugin_label = "系统工具"
     plugin_author = "tafei"
     author_url = "https://github.com/cudamin"
@@ -127,7 +112,6 @@ class SpaceCleaner(_PluginBase):
 
     # === 内部状态 ===
     _scheduler_thread = None
-    _scheduler_running = False
     _scheduler_event = None
     _stop_event = threading.Event()
     _threads: set = set()
@@ -167,6 +151,7 @@ class SpaceCleaner(_PluginBase):
     _rss_fail_max = 3
     _rss_fail_keep = 500
     _rss_lk = threading.Lock()
+    _rss_state = None
     _api_recognize_cache: List[dict] = []  # TMDB API 识别失败后的独立负缓存
     _api_recognize_cache_max = 5
     _api_recognize_success_cache: List[dict] = []  # TMDB API 识别成功后的独立正缓存
@@ -206,6 +191,54 @@ class SpaceCleaner(_PluginBase):
             result = maximum
         return result
 
+    # 配置白名单与类默认值共同决定类型。表单预填的两个周期不适用于未配置的调度任务。
+    _CONFIG_KEYS = (
+        "enabled", "min_free_percent", "delete_by_target", "target_free_percent", "delete_count", "check_cron",
+        "dry_run", "delete_other_versions", "notify", "delete_by_record", "pb_filter_watched", "watched_threshold",
+        "rss_on", "rss_cron", "rss_urls", "rss_urls_anibt", "rss_dl", "rss_rule_group", "rss_sz", "rss_inc",
+        "rss_exc", "rss_once", "rss_ntf", "rss_th", "rss_wash_mode", "rss_anibt_match", "rss_ai_identify",
+        "rss_ai_add_words", "rss_ep_gap", "rss_proxy_retry", "rss_save_path", "clean_downloader", "rename_on",
+        "rename_cron", "rename_downloader", "rename_format", "rss_rename_listen", "rename_listen_native",
+        "rename_skip_tagged", "rename_tag",
+    )
+    _LIMITS = {"min_free_percent": (1, 99), "target_free_percent": (1, 99), "delete_count": (1, None),
+               "watched_threshold": (1, 100), "rss_th": (1, 100), "rss_ep_gap": (0, 999)}
+
+    @classmethod
+    def _config_defaults(cls) -> dict:
+        defaults = {key: getattr(cls, "_" + key) for key in cls._CONFIG_KEYS}
+        return dict(defaults, clean_downloader=[], rename_downloader=[], run_now=False, rename_once=False, rss_ntf=True)
+
+    def _load_options(self, config: dict) -> None:
+        """每次重载都从默认值开始，避免上一轮的开关、下载器和命名模板残留。"""
+        for key, default in self._config_defaults().items():
+            raw = config.get(key, default)
+            if key in self._LIMITS:
+                value = self._to_int(raw, default, *self._LIMITS[key])
+            elif isinstance(default, bool):
+                # 旧配置有时把开关写成字符串，不能用非空字符串授权清理。
+                if isinstance(raw, str):
+                    flag = raw.strip().casefold()
+                    value = flag in ("true", "1", "yes", "on")
+                    if key == "dry_run" and flag not in ("false", "0", "no", "off", ""):
+                        value = True
+                else:
+                    value = raw is True or raw == 1
+            elif isinstance(default, list):
+                items = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+                value = [str(item) for item in items if item]
+            else:
+                value = str(raw or "")
+                if key in ("rename_cron", "rename_format", "rename_tag"):
+                    value = value.strip() or default
+            setattr(self, "_" + key, value)
+        # 旧版以小时为单位，仅在未指定 cron 时迁移。
+        self._check_cron = str(config.get("check_cron") or "").strip()
+        if not self._check_cron:
+            legacy = str(config.get("check_interval") or "").strip()
+            hours = min(23, int(legacy)) if legacy.isdigit() else 0
+            self._check_cron = "0 * * * *" if hours == 1 else f"0 */{hours or 6} * * *"
+
     def init_plugin(self, config: dict = None) -> None:
         stopped = self.stop_service()
         if stopped is False:
@@ -215,40 +248,10 @@ class SpaceCleaner(_PluginBase):
         self._threads = set()
         self._thread_lock = threading.Lock()
         self._running = self._rss_busy = self._rename_busy = False
-        self._enabled = self._rss_on = False
-        self._min_free_percent = 10
-        self._target_free_percent = 20
-        self._delete_by_target = self._dry_run = self._notify = False
-        self._delete_other_versions = True
-        self._delete_by_record = False
-        self._pb_filter_watched = True
-        self._watched_threshold = 85
-        self._delete_count = 1
-        self._check_cron = "0 */6 * * *"
-        self._clean_downloader = []
-        self._rss_cron = self._rss_urls = self._rss_urls_anibt = self._rss_sz = self._rss_inc = self._rss_exc = ""
-        self._rss_dl = ""
-        self._rss_rule_group = ""
-        self._rss_once = self._rss_ntf = False
-        self._rss_th = 85
-        self._rss_wash_mode = False
-        self._rss_anibt_match = False
-        self._rss_anibt_base = "https://anibt.net"
-        self._rss_anibt_max = 10
-        self._rss_ai_identify = False
-        self._rss_ai_add_words = True
-        self._rss_ai_max = 1
-        self._rss_ep_gap = 12
-        self._rss_proxy_retry = True
-        self._rss_save_path = ""
-        self._rename_on = self._rename_once = self._rss_rename_listen = False
-        self._rename_listen_native = False
-        self._rename_skip_tagged = True
-        self._rename_cron = ""
-        self._rename_downloader = []
-        self._rename_format = ("{{ title }}{% if year %} ({{ year }}){% endif %}"
-                               "{% if season_episode %} - {{season_episode}}{% endif %}")
-        self._rename_tag = "SC-renamed"
+        self._load_options({"notify": False, "rss_ntf": False})
+        self._rss_anibt_base = type(self)._rss_anibt_base
+        self._rss_anibt_max = type(self)._rss_anibt_max
+        self._rss_ai_max = type(self)._rss_ai_max
         self._pb = self._latest_episode_records(list(self.get_data("pb") or []))
         self.save_data("pb", self._pb)
         # 删除记录只保留真实删除/失败结果，历史遗留的试运行条目在这里一次性清掉
@@ -260,168 +263,59 @@ class SpaceCleaner(_PluginBase):
         self._api_recognize_success_cache = self._load_api_recognize_success_cache()
         self._load_anibt_cache()
         self._rss_anibt_dirty = False
-        self._stop_rss_scheduler()
-
         if not config:
             return
-
-        # 空间清理配置
-        self._enabled = bool(config.get("enabled"))
-        self._min_free_percent = self._to_int(config.get("min_free_percent"), 10, 1, 99)
-        self._delete_by_target = bool(config.get("delete_by_target"))
-        self._target_free_percent = self._to_int(config.get("target_free_percent"), 20, 1, 99)
-        self._delete_count = self._to_int(config.get("delete_count"), 1, 1)
-        self._check_cron = str(config.get("check_cron") or "").strip()
-        if not self._check_cron:
-            # 兼容旧版「执行周期（小时）」配置，迁移为等价 cron 表达式
-            legacy_hours = str(config.get("check_interval") or "").strip()
-            if legacy_hours.isdigit() and int(legacy_hours) > 0:
-                hours = min(23, int(legacy_hours))
-                self._check_cron = "0 * * * *" if hours == 1 else f"0 */{hours} * * *"
-            else:
-                self._check_cron = "0 */6 * * *"
-        self._dry_run = bool(config.get("dry_run"))
-        self._delete_other_versions = bool(config.get("delete_other_versions", True))
-        self._delete_by_record = bool(config.get("delete_by_record"))
-        self._notify = bool(config.get("notify", True))
-        # 详情页视图状态（页签/分页/排序/筛选/搜索）持久化在插件数据 pb_view_state 中，这里只取默认筛选
-        self._pb_filter_watched = bool(config.get("pb_filter_watched", True))
-        self._watched_threshold = self._to_int(config.get("watched_threshold"), 85, 1, 100)
-        raw = config.get("clean_downloader") or []
-        if isinstance(raw, list):
-            self._clean_downloader = [str(d) for d in raw if d]
-        elif isinstance(raw, str):
-            self._clean_downloader = [raw] if raw else []
-        else:
-            self._clean_downloader = []
-        run_now = bool(config.get("run_now"))
-
-        # RSS 下载配置
-        self._rss_on = bool(config.get("rss_on"))
-        self._rss_cron = str(config.get("rss_cron") or "")
-        self._rss_urls = str(config.get("rss_urls") or "")
-        self._rss_urls_anibt = str(config.get("rss_urls_anibt") or "")
-        self._rss_dl = str(config.get("rss_dl") or "")
-        self._rss_rule_group = str(config.get("rss_rule_group") or "")
-        self._rss_sz = str(config.get("rss_sz") or "")
-        self._rss_inc = str(config.get("rss_inc") or "")
-        self._rss_exc = str(config.get("rss_exc") or "")
-        self._rss_once = bool(config.get("rss_once"))
-        self._rss_ntf = bool(config.get("rss_ntf", True))
-        self._rss_th = self._to_int(config.get("rss_th"), 85, 1, 100)
+        self._load_options(config)
         self._rss_seen = dict.fromkeys(self.get_data("rss_seen") or [])
         self._rss_washed = self._load_rss_washed(self.get_data("rss_washed"))
         self._rss_fail = self._load_rss_fail(self.get_data("rss_fail_count"))
+        self._rss_state = self._make_rss_state()
         # 旧版洗版记录只存了 tmdbid:SxxExx，这里按下载历史补一次标题并落盘
         self._backfill_washed_titles()
-        self._rss_wash_mode = bool(config.get("rss_wash_mode"))
-        self._rss_anibt_match = bool(config.get("rss_anibt_match"))
-        self._rss_ai_identify = bool(config.get("rss_ai_identify"))
-        self._rss_ai_add_words = bool(config.get("rss_ai_add_words", True))
-        # 单轮智能助手调用次数固定为 1（不再开放配置）
-        self._rss_ai_max = 1
-        self._rss_ep_gap = self._to_int(config.get("rss_ep_gap"), 12, 0, 999)
-        self._rss_proxy_retry = bool(config.get("rss_proxy_retry", True))
-        self._rss_save_path = str(config.get("rss_save_path") or "")
-
-        # 种子自动重命名配置
-        self._rename_on = bool(config.get("rename_on"))
-        self._rename_cron = str(config.get("rename_cron") or "").strip()
-        raw_rd = config.get("rename_downloader") or []
-        if isinstance(raw_rd, list):
-            self._rename_downloader = [str(d) for d in raw_rd if d]
-        elif isinstance(raw_rd, str):
-            self._rename_downloader = [raw_rd] if raw_rd else []
-        else:
-            self._rename_downloader = []
-        fmt = str(config.get("rename_format") or "").strip()
-        self._rename_format = fmt or self._rename_format
-        self._rss_rename_listen = bool(config.get("rss_rename_listen"))
-        self._rename_listen_native = bool(config.get("rename_listen_native"))
-        self._rename_skip_tagged = bool(config.get("rename_skip_tagged", True))
-        self._rename_tag = str(config.get("rename_tag") or "SC-renamed").strip() or "SC-renamed"
-        rename_once = bool(config.get("rename_once"))
-
-        # 旧版只有一个 RSS 链接框：配置里仍有 AniBT 链接（或链接填在 AniBT 栏之外）时
-        # 自动拆到「AniBT RSS」栏并落盘。必须放在所有配置读取之后，否则会把未读取的字段写成默认值。
-        if self._rss_split_urls():
-            self._update_config()
+        # 配置迁移和一次性开关复位共用一次写入，派发前就消费掉未启用功能的请求。
+        run_now, rss_once, rename_once = self._run_now, self._rss_once, self._rename_once
+        self._run_now = self._rss_once = self._rename_once = False
+        migrated_cron = "check_interval" in config and not str(config.get("check_cron") or "").strip()
+        if self._rss_split_urls() or migrated_cron or run_now or rss_once or rename_once:
+            if self._update_config() is False:
+                logger.error("SC 配置保存被拒绝，跳过任务派发，请重新保存配置")
+                return
 
         if self._enabled:
             self._start_scheduler()
         if run_now:
-            config["run_now"] = False
-            self.update_config(config)
             self._start_thread(self._run_now_task, "SC-RunNow")
 
-        if self._rss_once:
-            self._rss_once = False
-            self._update_config()
-            if self._rss_on and self._rss_sources():
-                self._start_thread(self._rss_run, "SC-RssOnce")
+        if rss_once and self._rss_on and self._rss_sources():
+            self._start_thread(self._rss_run, "SC-RssOnce")
         if self._rss_on and self._rss_cron and self._rss_sources():
-            # 重新注册前先停掉上一轮调度器，避免重复保存配置后多个调度器并发跑 RSS
-            self._stop_rss_scheduler()
-            try:
-                trigger = CronTrigger.from_crontab(self._rss_cron)
-            except Exception as exc:
-                logger.error(f"SC-RSS 执行周期表达式无效（{self._rss_cron}）: {exc}，回退为 */30 * * * *")
-                trigger = CronTrigger.from_crontab("*/30 * * * *")
-            s = BackgroundScheduler(timezone=settings.TZ)
-            s.add_job(self._start_thread, trigger, args=(self._rss_run, "SC-RssScheduled"),
-                      kwargs={"stop_event": self._stop_event})
-            s.start()
-            self._rss_s = s
+            self._rss_s = self._schedule(self._rss_cron, "*/30 * * * *", self._rss_run, "SC-RssScheduled", "SC-RSS")
 
         # 种子自动重命名：立即运行一次 + 定时调度
-        if rename_once:
-            config["rename_once"] = False
-            self._rename_once = False
-            self.update_config(config)
-            if self._rename_on:
-                self._start_thread(self._rename_run, "SC-RenameOnce")
+        if rename_once and self._rename_on:
+            self._start_thread(self._rename_run, "SC-RenameOnce")
         if self._rename_on and self._rename_cron:
-            self._stop_rename_scheduler()
-            try:
-                rn_trigger = CronTrigger.from_crontab(self._rename_cron)
-            except Exception as exc:
-                logger.error(f"SC-Rename 执行周期表达式无效（{self._rename_cron}）: {exc}，回退为 0 */12 * * *")
-                rn_trigger = CronTrigger.from_crontab("0 */12 * * *")
-            rn = BackgroundScheduler(timezone=settings.TZ)
-            rn.add_job(self._start_thread, rn_trigger, args=(self._rename_run, "SC-RenameScheduled"),
-                       kwargs={"stop_event": self._stop_event})
-            rn.start()
-            self._rename_s = rn
+            self._rename_s = self._schedule(self._rename_cron, "0 */12 * * *", self._rename_run,
+                                            "SC-RenameScheduled", "SC-Rename")
+
+    def _schedule(self, cron, fallback, task, name, label):
+        scheduler = BackgroundScheduler(timezone=settings.TZ)
+        self._register_job(scheduler, cron, fallback, task, name, label)
+        return scheduler
+
+    def _register_job(self, scheduler, cron, fallback, task, name, label):
+        """派发时携带本代停止事件，旧回调不得进入下一代。"""
+        try:
+            trigger = CronTrigger.from_crontab(cron)
+        except Exception as exc:
+            logger.error(f"{label} 执行周期表达式无效（{cron}）: {exc}，回退为 {fallback}")
+            trigger = CronTrigger.from_crontab(fallback)
+        scheduler.add_job(self._start_thread, trigger, args=(task, name), kwargs={"stop_event": self._stop_event})
+        scheduler.start()
 
     def _update_config(self):
-        self.update_config({
-            "enabled": self._enabled, "min_free_percent": self._min_free_percent,
-            "delete_by_target": self._delete_by_target, "target_free_percent": self._target_free_percent,
-            "delete_count": self._delete_count, "check_cron": self._check_cron,
-            "dry_run": self._dry_run,
-            "delete_other_versions": self._delete_other_versions, "notify": self._notify,
-            "delete_by_record": self._delete_by_record,
-            "run_now": False,
-            "pb_filter_watched": self._pb_filter_watched, "watched_threshold": self._watched_threshold,
-            "rss_on": self._rss_on, "rss_cron": self._rss_cron, "rss_urls": self._rss_urls,
-            "rss_urls_anibt": self._rss_urls_anibt,
-            "rss_dl": self._rss_dl, "rss_rule_group": self._rss_rule_group,
-            "rss_sz": self._rss_sz, "rss_inc": self._rss_inc,
-            "rss_exc": self._rss_exc, "rss_once": self._rss_once, "rss_ntf": self._rss_ntf,
-            "rss_th": self._rss_th, "rss_wash_mode": self._rss_wash_mode,
-            "rss_anibt_match": self._rss_anibt_match,
-            "rss_ai_identify": self._rss_ai_identify,
-            "rss_ai_add_words": self._rss_ai_add_words,
-            "rss_ep_gap": self._rss_ep_gap,
-            "rss_proxy_retry": self._rss_proxy_retry,
-            "rss_save_path": self._rss_save_path,
-            "clean_downloader": self._clean_downloader,
-            "rename_on": self._rename_on, "rename_cron": self._rename_cron,
-            "rename_downloader": self._rename_downloader, "rename_format": self._rename_format,
-            "rename_once": False, "rss_rename_listen": self._rss_rename_listen,
-            "rename_listen_native": self._rename_listen_native,
-            "rename_skip_tagged": self._rename_skip_tagged, "rename_tag": self._rename_tag,
-        })
+        options = {key: getattr(self, "_" + key) for key in self._CONFIG_KEYS}
+        return self.update_config(dict(options, run_now=False, rename_once=False))
 
     def get_state(self) -> bool:
         return self._enabled or self._rss_on or self._rename_on
@@ -445,48 +339,84 @@ class SpaceCleaner(_PluginBase):
             "SHOW": "TV", "SERIES": "TV", "TV": "TV",
         }.get(value.upper(), value)
 
+    @staticmethod
+    def _webhook_guid_ids(guids) -> List[str]:
+        """提取 Plex Guid 中明确标为 TMDB 的 ID，忽略 Plex 自有标识。"""
+        ids = []
+        for guid in guids if isinstance(guids, list) else [guids]:
+            value = guid.get("id") if isinstance(guid, dict) else guid
+            match = re.search(r"tmdb(?:id)?[=:/_-]+(\d+)", str(value or ""), re.IGNORECASE)
+            if match and (tid := match.group(1).lstrip("0")):
+                ids.append(tid)
+        return ids
+
+    @staticmethod
+    def _webhook_paths(ev, meta: dict) -> List[str]:
+        """保留统一路径及 Plex 各版本和分段路径，供整剧身份交叉验证。"""
+        paths = [ev.item_path] if getattr(ev, "item_path", None) else []
+        for media in meta.get("Media") or []:
+            if isinstance(media, dict):
+                paths.extend(part["file"] for part in media.get("Part") or []
+                             if isinstance(part, dict) and part.get("file"))
+        return paths
+
+    @classmethod
+    def _webhook_series_ids(cls, ev, meta: dict, paths: List[str]) -> set[str]:
+        """Jellyfin 和 Plex 可能返回单集身份，单独收集父剧字段和目录标记。"""
+        channel = str(getattr(ev, "channel", None) or "").strip().lower()
+        if channel not in ("plex", "jellyfin", "emby") or cls._webhook_media_type(ev) not in ("Episode", "TV", "电视剧"):
+            return set()
+        if channel == "plex":
+            ids = set(cls._webhook_guid_ids(meta.get("grandparentGuid") or meta.get("GrandparentGuid")))
+        else:
+            data = getattr(ev, "json_object", None) or {}
+            providers = data.get("SeriesProviderIds") or {}
+            values = [data.get("SeriesProvider_tmdb"), data.get("SeriesTmdbId")]
+            if isinstance(providers, dict):
+                values.extend(v for k, v in providers.items() if k.lower() == "tmdb")
+            ids = {str(v).strip().lstrip("0") for v in values if str(v).strip().isdecimal()}
+            ids.discard("")
+        for path in paths:
+            # 文件名上的标记可能是单集 ID，不能用来与父级目录投票。
+            directory = str(path).replace("\\", "/").rpartition("/")[0]
+            for match in re.finditer(r"(?<![a-z0-9])tmdb(?:id)?[=_-](\d+)(?![a-z0-9])", directory, re.I):
+                if tid := match.group(1).lstrip("0"):
+                    ids.add(tid)
+        return ids
+
     @classmethod
     def _webhook_tmdb_id(cls, ev) -> Optional[str]:
-        """优先读统一媒体身份，缺失时从 Plex Metadata/Guid 或文件路径提取 TMDB ID。"""
+        """Emby 已查父剧。Jellyfin、Plex 单集字段和文件名不提供可信的整剧身份。"""
+        meta = cls._webhook_metadata(ev)
+        paths = cls._webhook_paths(ev, meta)
         tid = getattr(ev, "tmdb_id", None)
-        if tid:
-            return str(tid)
         source = getattr(ev, "media_source", None)
         source_value = getattr(source, "value", source)
         media_id = getattr(ev, "media_id", None)
-        if str(source_value or "").strip().lower() == "themoviedb" and media_id:
-            return str(media_id)
+        if not tid and str(source_value or "").strip().lower() == "themoviedb":
+            tid = media_id
+        channel = str(getattr(ev, "channel", None) or "").strip().lower()
+        if cls._webhook_media_type(ev) in ("Episode", "TV", "电视剧") and channel in ("emby", "jellyfin", "plex"):
+            if channel == "emby" and tid:
+                return str(tid)
+            series_ids = cls._webhook_series_ids(ev, meta, paths)
+            return next(iter(series_ids)) if len(series_ids) == 1 else None
+        if tid:
+            return str(tid)
 
-        meta = cls._webhook_metadata(ev)
-        guids = meta.get("Guid") or meta.get("guid") or []
-        if isinstance(guids, (str, dict)):
-            guids = [guids]
-        for guid in guids:
-            value = guid.get("id") if isinstance(guid, dict) else str(guid)
-            m = re.search(r"tmdb(?:id)?[=:/_-]+(\d+)", str(value or ""), re.IGNORECASE)
+        guids = cls._webhook_guid_ids(meta.get("Guid") or meta.get("guid"))
+        if guids:
+            return guids[0]
+        for path in paths:
+            m = re.search(r"tmdbid[=_-](\d+)", str(path), re.IGNORECASE)
             if m:
                 return m.group(1)
-
-        path = str(getattr(ev, "item_path", None) or "")
-        if not path:
-            for media in meta.get("Media") or []:
-                for part in (media.get("Part") or []) if isinstance(media, dict) else []:
-                    if isinstance(part, dict) and part.get("file"):
-                        path = str(part["file"])
-                        break
-                if path:
-                    break
-        m = re.search(r"tmdbid[=_-](\d+)", path, re.IGNORECASE)
-        return m.group(1) if m else None
+        return None
 
     @classmethod
     def _webhook_percentage(cls, ev) -> float:
         """读播放进度；Plex 只给 viewOffset/duration，scrobble 事件视为已看完。"""
-        pct = getattr(ev, "percentage", None)
-        try:
-            value = float(pct) if pct is not None else 0.0
-        except (TypeError, ValueError):
-            value = 0.0
+        value = playback_progress(getattr(ev, "percentage", None))
         if value > 0:
             return value
         if "scrobble" in str(getattr(ev, "event", "") or "").lower():
@@ -495,9 +425,9 @@ class SpaceCleaner(_PluginBase):
         try:
             offset = float(meta.get("viewOffset") or 0)
             duration = float(meta.get("duration") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0.0
-        return offset / duration * 100 if duration > 0 else 0.0
+        return playback_progress(offset / duration * 100) if duration > 0 else 0.0
 
     @eventmanager.register(EventType.WebhookMessage)
     def on_webhook(self, event: Event) -> None:
@@ -516,19 +446,13 @@ class SpaceCleaner(_PluginBase):
             return
         media_type = self._webhook_media_type(ev)
         pct = self._webhook_percentage(ev)
-        logger.info(f"SC webhook: {ev.item_name} event={ev.event} media_type={media_type} tmdb={self._webhook_tmdb_id(ev)} s={ev.season_id} e={ev.episode_id} {pct:.1f}%")
+        tid = self._webhook_tmdb_id(ev)
+        logger.info(f"SC webhook: {ev.item_name} event={ev.event} media_type={media_type} tmdb={tid} s={ev.season_id} e={ev.episode_id} {pct:.1f}%")
         if media_type not in ("TV", "电视剧", "SHOW", "SERIES", "Episode", "episode", "Movie", "movie"):
             return
         if not ev.item_name:
             return
-        if media_type in ("TV", "电视剧", "SHOW", "SERIES", "Episode", "episode"):
-            if not ev.season_id or not ev.episode_id:
-                return
-        tid = self._webhook_tmdb_id(ev)
-        if not tid and ev.item_path:
-            m = re.search(r'tmdbid[=_](\d+)', ev.item_path)
-            if m:
-                tid = m.group(1)
+        is_tv = media_type not in ("Movie", "movie")
         # 季集号不能确定作品身份：缺少明确 ID 时保留原播放缓存。
         if not tid:
             return
@@ -537,17 +461,22 @@ class SpaceCleaner(_PluginBase):
             pct = float(pct)
         except (ValueError, TypeError):
             return
-        try:
-            sn = int(ev.season_id) if ev.season_id else 0
-            en = int(ev.episode_id) if ev.episode_id else 0
-        except (ValueError, TypeError):
-            sn = en = 0
-        if sn > 0 and en > 0:
-            k = f"{tmdb}:S{sn:02d}E{en:02d}"
+        sn = en = 0
+        if is_tv:
+            # 特别篇或无效季集不能回退到同编号的电影。
+            try:
+                sn, en = int(ev.season_id), int(ev.episode_id)
+            except (ValueError, TypeError):
+                return
+            if sn <= 0 or en <= 0:
+                return
+            playback_key = PlaybackKey.tv_episode(tmdb, sn, en)
+            k = playback_key.serialize()
             se_display = f"S{sn:02d}E{en:02d}"
             n = self._normalize_episode_display(ev.item_name, sn, en)
         else:
-            k = f"{tmdb}:M"
+            playback_key = PlaybackKey.movie(tmdb)
+            k = playback_key.serialize()
             n = ev.item_name
             se_display = ""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -555,33 +484,42 @@ class SpaceCleaner(_PluginBase):
         self._sync_pb_from_data()
         with self._pb_lock:
             for r in self._pb:
-                if r.get("k") == k:
+                if PlaybackKey.parse(r.get("k")) == playback_key:
                     if pct > (r.get("p", 0) or 0):
                         r["p"] = pct
                         r["t"] = ts
+                    self._pb_cache = None
                     self.save_data("pb", self._pb)
                     logger.info(f"SC cached: {n} {se_display} {pct:.1f}%")
                     return
-            if sn > 0 and en > 0:
+            if is_tv:
                 # 同一剧同一季只保留季内最靠后的播放缓存；旧集事件不覆盖新集。
                 # 折叠粒度必须是「媒体 + 季」：按整部剧折叠会丢掉旧季记录，
                 # 导致旧季永远不满足「该季最后一集已看完」而无法清理。
-                prefix = f"{tmdb}:S{sn:02d}E"
                 latest_ep = max(
-                    (int(r.get("e") or 0)
-                     for r in self._pb if str(r.get("k", "")).startswith(prefix)),
+                    (key.episode or 0 for r in self._pb
+                     if (key := PlaybackKey.parse(r.get("k")))
+                     and key.kind == PlaybackKind.TV
+                     and key.tmdb_id == tmdb and key.season == sn),
                     default=0,
                 )
                 if latest_ep > en:
                     logger.info(f"SC cached skipped old episode: {n} {se_display}")
                     return
-                self._pb = [r for r in self._pb if not str(r.get("k", "")).startswith(prefix)]
+            if is_tv:
+                self._pb = [
+                    r for r in self._pb
+                    if not ((key := PlaybackKey.parse(r.get("k")))
+                            and key.kind == PlaybackKind.TV
+                            and key.tmdb_id == tmdb and key.season == sn)
+                ]
             self._pb.append({"k": k, "n": n, "s": sn, "e": en, "p": pct, "t": ts})
+            self._pb_cache = None
         self.save_data("pb", self._pb)
         logger.info(f"SC cached: {n} {se_display} {pct:.1f}%")
 
-    @staticmethod
-    def _latest_episode_records(records: List[dict]) -> List[dict]:
+    @classmethod
+    def _latest_episode_records(cls, records: List[dict]) -> List[dict]:
         """按「媒体 + 季」压缩播放缓存，每季只保留季内集号最大的记录。
 
         不能按整个媒体折叠：多季剧如果只留下最新一季的记录，旧季的「最后一集
@@ -589,59 +527,52 @@ class SpaceCleaner(_PluginBase):
         """
         latest = {}
         movies = []
-        for record in records:
-            match = re.match(r'^(\d+):S(\d+)E(\d+)$', str(record.get("k", "")))
-            if not match:
+        for row in records:
+            if not isinstance(row, dict):
+                continue
+            key = PlaybackKey.parse(row.get("k"))
+            record = dict(row, p=playback_progress(row.get("p"))) if key else row
+            if not key or key.kind != PlaybackKind.TV:
                 movies.append(record)
                 continue
-            season_key = (int(match.group(1)), int(match.group(2)))
-            episode = int(match.group(3))
+            season_key = (key.tmdb_id, key.season)
+            episode = key.episode or 0
             current = latest.get(season_key)
             if current is None or episode > current[0]:
                 latest[season_key] = (episode, record)
+            elif episode == current[0]:
+                # 同集别名独立合并优先标记，时间和标题跟随进度最高的记录，不跨集继承。
+                previous = current[1]
+                winner = max((previous, record), key=lambda r: (r["p"], str(r.get("t") or ""),
+                                                               r["k"] == key.serialize()))
+                if previous.get("prio") or record.get("prio"):
+                    winner["prio"] = True
+                latest[season_key] = (episode, winner)
         return movies + [item[1] for item in latest.values()]
 
     # ==================== API ====================
 
     def get_api(self) -> List[Dict[str, Any]]:
-        return [
-            # ---- 对外接口 ----
-            {"path": "/dry_run", "endpoint": self.api_dry_run, "methods": ["GET"], "summary": "试运行"},
-            {"path": "/run_now", "endpoint": self.api_run_now, "methods": ["GET"], "summary": "立即清理"},
-            {"path": "/delete_history", "endpoint": self.api_delete_history, "methods": ["GET"], "summary": "删除历史"},
-            {"path": "/space_info", "endpoint": self.api_space_info, "methods": ["GET"], "summary": "空间信息"},
-            # ---- 详情页视图 ----
-            {"path": "/refresh", "endpoint": self.page_refresh, "methods": ["GET"], "summary": "刷新详情页数据"},
-            {"path": "/dt_tab", "endpoint": self.set_data_tab, "methods": ["GET"], "summary": "切换详情页页签"},
-            {"path": "/notice_clear", "endpoint": self.clear_notice, "methods": ["GET"], "summary": "关闭详情页提示"},
-            # ---- 播放缓存 ----
-            {"path": "/pb_page", "endpoint": self.set_pb_page, "methods": ["GET"], "summary": "设置播放缓存页码"},
-            {"path": "/pb_size", "endpoint": self.set_pb_size, "methods": ["GET"], "summary": "设置播放缓存每页条数"},
-            {"path": "/pb_sort", "endpoint": self.set_pb_sort, "methods": ["GET"], "summary": "设置播放缓存排序"},
-            {"path": "/pb_filter", "endpoint": self.set_pb_filter, "methods": ["GET"], "summary": "设置播放缓存筛选"},
-            {"path": "/pb_filter_toggle", "endpoint": self.toggle_pb_filter, "methods": ["GET"], "summary": "切换已看完筛选"},
-            {"path": "/pb_search", "endpoint": self.set_pb_search, "methods": ["GET"], "summary": "设置播放缓存搜索关键字"},
-            {"path": "/pb_mark_watched", "endpoint": self.pb_mark_watched, "methods": ["GET"], "summary": "将单条播放记录标记为已看"},
-            {"path": "/pb_mark_all_watched", "endpoint": self.pb_mark_all_watched, "methods": ["GET"], "summary": "将所有未看完记录标记为已看"},
-            {"path": "/pb_toggle_prio", "endpoint": self.pb_toggle_prio, "methods": ["GET"], "summary": "切换播放记录优先删除标记"},
-            {"path": "/del_pb_item", "endpoint": self.del_pb_item, "methods": ["GET"], "summary": "删除单条播放缓存"},
-            {"path": "/clear_pb", "endpoint": self.clear_pb, "methods": ["GET"], "summary": "清除所有播放缓存"},
-            # ---- 删除记录 ----
-            {"path": "/dh_filter", "endpoint": self.set_dh_filter, "methods": ["GET"], "summary": "设置删除记录筛选"},
-            {"path": "/dh_clear", "endpoint": self.clear_delete_history, "methods": ["GET"], "summary": "清空删除记录"},
-            # ---- 快捷操作 ----
-            {"path": "/quick_clean", "endpoint": self.quick_clean, "methods": ["GET"], "summary": "详情页立即清理"},
-            # ---- RSS ----
-            {"path": "/rss_run_once", "endpoint": self.rss_run_once, "methods": ["GET"], "summary": "立即刷新RSS"},
-            {"path": "/rss_ca", "endpoint": self.rss_ca, "methods": ["GET"], "summary": "清除RSS已处理报文"},
-            {"path": "/rss_wash_clear", "endpoint": self.rss_wash_clear, "methods": ["GET"], "summary": "清除洗版记录"},
-            # ---- 种子自动重命名 ----
-            {"path": "/rename_run_once", "endpoint": self.rename_run_once, "methods": ["GET"], "summary": "立即执行种子重命名"},
-            # ---- 识别缓存 ----
-            {"path": "/cache_clear", "endpoint": self.cache_clear, "methods": ["GET"], "summary": "清空识别缓存"},
-            {"path": "/del_cache_item", "endpoint": self.del_cache_item, "methods": ["GET"],
-             "summary": "删除单条识别缓存"},
-        ]
+        entries = (
+            ("/dry_run", self.api_dry_run, "试运行"), ("/run_now", self.api_run_now, "立即清理"),
+            ("/delete_history", self.api_delete_history, "删除历史"), ("/space_info", self.api_space_info, "空间信息"),
+            ("/refresh", self.page_refresh, "刷新详情页数据"), ("/dt_tab", self.set_data_tab, "切换详情页页签"),
+            ("/notice_clear", self.clear_notice, "关闭详情页提示"), ("/pb_page", self.set_pb_page, "设置播放缓存页码"),
+            ("/pb_size", self.set_pb_size, "设置播放缓存每页条数"), ("/pb_sort", self.set_pb_sort, "设置播放缓存排序"),
+            ("/pb_filter", self.set_pb_filter, "设置播放缓存筛选"), ("/pb_filter_toggle", self.toggle_pb_filter, "切换已看完筛选"),
+            ("/pb_search", self.set_pb_search, "设置播放缓存搜索关键字"),
+            ("/pb_mark_watched", self.pb_mark_watched, "将单条播放记录标记为已看"),
+            ("/pb_mark_all_watched", self.pb_mark_all_watched, "将所有未看完记录标记为已看"),
+            ("/pb_toggle_prio", self.pb_toggle_prio, "切换播放记录优先删除标记"),
+            ("/del_pb_item", self.del_pb_item, "删除单条播放缓存"), ("/clear_pb", self.clear_pb, "清除所有播放缓存"),
+            ("/dh_filter", self.set_dh_filter, "设置删除记录筛选"), ("/dh_clear", self.clear_delete_history, "清空删除记录"),
+            ("/quick_clean", self.quick_clean, "详情页立即清理"), ("/rss_run_once", self.rss_run_once, "立即刷新RSS"),
+            ("/rss_ca", self.rss_ca, "清除RSS已处理报文"), ("/rss_wash_clear", self.rss_wash_clear, "清除洗版记录"),
+            ("/rename_run_once", self.rename_run_once, "立即执行种子重命名"),
+            ("/cache_clear", self.cache_clear, "清空识别缓存"), ("/del_cache_item", self.del_cache_item, "删除单条识别缓存"),
+        )
+        return [{"path": path, "endpoint": endpoint, "methods": ["GET"], "summary": summary}
+                for path, endpoint, summary in entries]
 
     # ---------- 详情页视图状态 ----------
 
@@ -733,15 +664,25 @@ class SpaceCleaner(_PluginBase):
 
     # ---------- 播放缓存操作 ----------
 
-    def _sync_pb_from_data(self) -> None:
+    def _sync_pb_from_data(self) -> bool:
         """把内存播放缓存与插件数据对齐，避免不同插件实例互相覆盖。"""
         stored = self.get_data("pb")
         if not isinstance(stored, list):
-            return
+            return False
         with self._pb_lock:
             if stored != self._pb:
-                self._pb = stored
+                self._pb = self._latest_episode_records(stored)
                 self._pb_cache = None
+        return True
+
+    @staticmethod
+    def _playback_keys_match(stored: Any, requested: Any) -> bool:
+        """按原始键或解析后的媒体身份匹配播放缓存，并保留不透明旧键。"""
+        if stored == requested:
+            return True
+        stored_key = PlaybackKey.parse(stored)
+        requested_key = PlaybackKey.parse(requested)
+        return bool(stored_key and requested_key and stored_key == requested_key)
 
     def del_pb_item(self, k: str, apikey: str = ""):
         """删除单条播放缓存记录（不动媒体库文件）。"""
@@ -750,7 +691,7 @@ class SpaceCleaner(_PluginBase):
         self._sync_pb_from_data()
         with self._pb_lock:
             before = len(self._pb)
-            self._pb = [r for r in self._pb if r.get("k") != k]
+            self._pb = [r for r in self._pb if not self._playback_keys_match(r.get("k"), k)]
             changed = len(self._pb) != before
             snapshot = list(self._pb)
         if changed:
@@ -782,7 +723,7 @@ class SpaceCleaner(_PluginBase):
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._pb_lock:
             for r in self._pb:
-                if r.get("k") == k:
+                if self._playback_keys_match(r.get("k"), k):
                     r["p"] = 100.0
                     r["t"] = ts
                     marked = True
@@ -802,7 +743,7 @@ class SpaceCleaner(_PluginBase):
         new_state = None
         with self._pb_lock:
             for r in self._pb:
-                if r.get("k") == k:
+                if self._playback_keys_match(r.get("k"), k):
                     new_state = not bool(r.get("prio"))
                     r["prio"] = new_state
                     break
@@ -887,11 +828,9 @@ class SpaceCleaner(_PluginBase):
         if self._need_confirm("clear_seen", confirm,
                               "再次点击「确认清除已处理报文」将清空 RSS 去重记录，旧报文可能被重新下载"):
             return schemas.Response(success=True, message="等待确认")
-        self.save_data("rss_seen", [])
-        self.save_data("rss_fail_count", {})
         with self._rss_lk:
-            self._rss_seen = {}
-            self._rss_fail = {}
+            self._make_rss_state().clear_seen()
+        self._rss_save_dedup(save_washed=False)
         self._set_notice("已清除 RSS 已处理报文记录", "success")
         return schemas.Response(success=True)
 
@@ -902,9 +841,9 @@ class SpaceCleaner(_PluginBase):
         if self._need_confirm("clear_washed", confirm,
                               "再次点击「确认清除洗版记录」后，已洗版的剧集会被重新下载"):
             return schemas.Response(success=True, message="等待确认")
-        self.save_data("rss_washed", [])
         with self._rss_lk:
-            self._rss_washed = {}
+            self._make_rss_state().clear_washed()
+        self._rss_save_dedup(save_seen=False)
         self._set_notice("已清除洗版记录", "success")
         return schemas.Response(success=True)
 
@@ -924,6 +863,8 @@ class SpaceCleaner(_PluginBase):
         self._set_notice("已触发种子重命名，稍后查看下载器与日志", "success")
         return schemas.Response(success=True)
 
+    _CACHE_STORES = {"success": "api_recognize_success_cache", "negative": "api_recognize_cache"}
+
     def cache_clear(self, kind: str = "all", apikey: str = ""):
         """清空识别缓存：success 正缓存 / negative 负缓存 / all 全部。"""
         if apikey != settings.API_TOKEN:
@@ -933,12 +874,10 @@ class SpaceCleaner(_PluginBase):
         if kind not in labels:
             return schemas.Response(success=False, message="无效缓存类型")
         with self._api_recognize_cache_lock:
-            if kind in ("success", "all"):
-                self._api_recognize_success_cache = []
-                self.save_data("api_recognize_success_cache", [])
-            if kind in ("negative", "all"):
-                self._api_recognize_cache = []
-                self.save_data("api_recognize_cache", [])
+            for category, storage in self._CACHE_STORES.items():
+                if kind in (category, "all"):
+                    setattr(self, "_" + storage, [])
+                    self.save_data(storage, [])
         self._set_notice(f"已清空{labels[kind]}", "success")
         logger.info(f"SC 已清空{labels[kind]}")
         return schemas.Response(success=True)
@@ -956,28 +895,20 @@ class SpaceCleaner(_PluginBase):
         kind = (kind or "success").strip().lower()
         if not key:
             return schemas.Response(success=False, message="缺少缓存键")
-        if kind not in ("success", "negative"):
+        if kind not in self._CACHE_STORES:
             return schemas.Response(success=False, message="无效缓存类型")
+        storage = self._CACHE_STORES[kind]
         removed = None
         with self._api_recognize_cache_lock:
-            if kind == "success":
-                before = len(self._api_recognize_success_cache)
-                kept = [item for item in self._api_recognize_success_cache
-                        if str(item.get("key") or "").strip() != key]
-                if len(kept) != before:
-                    removed = next((item for item in self._api_recognize_success_cache
-                                    if str(item.get("key") or "").strip() == key), None)
-                    self._api_recognize_success_cache = kept
-                    self.save_data("api_recognize_success_cache", list(kept))
-            else:
-                before = len(self._api_recognize_cache)
-                kept = [item for item in self._api_recognize_cache
-                        if str(item.get("key") or "").strip() != key]
-                if len(kept) != before:
-                    removed = next((item for item in self._api_recognize_cache
-                                    if str(item.get("key") or "").strip() == key), None)
-                    self._api_recognize_cache = kept
-                    self.save_data("api_recognize_cache", list(kept))
+            kept = []
+            for item in getattr(self, "_" + storage):
+                if str(item.get("key") or "").strip() == key:
+                    removed = removed or item
+                else:
+                    kept.append(item)
+            if removed is not None:
+                setattr(self, "_" + storage, kept)
+                self.save_data(storage, list(kept))
         label = "识别成功缓存" if kind == "success" else "识别失败缓存"
         if removed is None:
             self._set_notice(f"{label}中未找到「{key}」", "warning")
@@ -1027,142 +958,86 @@ class SpaceCleaner(_PluginBase):
             pass
 
         def section(text: str, first: bool = False) -> dict:
-            """小节标题，统一间距。"""
             cls = "text-caption text-medium-emphasis mb-1" if first else "text-caption text-medium-emphasis mb-1 mt-2"
             return {"component": "div", "props": {"class": cls}, "text": text}
 
+        def control(component: str, model: str, **props) -> dict:
+            if "hint" in props:
+                props["persistent-hint"] = True
+            return {"component": component, "props": {"model": model, **props}}
+
+        def col(component: str, model: str, layout: dict, **props) -> dict:
+            return {"component": "VCol", "props": layout, "content": [control(component, model, **props)]}
+
+        def row(*columns: dict) -> dict:
+            return {"component": "VRow", "props": {"dense": True}, "content": list(columns)}
+
+        def note(text: str, layout: dict = None, kind: str = "info", alert_class: str = "mb-0") -> dict:
+            return {"component": "VCol", "props": layout or {"cols": 12}, "content": [{
+                "component": "VAlert", "props": {"type": kind, "variant": "tonal", "density": "compact", "class": alert_class},
+                "content": [{"component": "div", "props": {"class": "text-caption"}, "text": text}],
+            }]}
+
         divider = {"component": "VDivider", "props": {"class": "my-3"}}
+        clean_form = {"component": "VForm", "content": [
+            section("基本设置", True), row(
+                col("VSwitch", "enabled", {"cols": 6, "md": 3}, label="启用插件"),
+                col("VSwitch", "notify", {"cols": 6, "md": 3}, label="通知"),
+                col("VSwitch", "dry_run", {"cols": 6, "md": 3}, label="试运行模式", hint="仅在日志中显示将要删除的资源，不实际删除"),
+                col("VSwitch", "run_now", {"cols": 6, "md": 3}, label="立即运行一次")),
+            divider, section("清理参数"), row(
+                col("VTextField", "min_free_percent", {"cols": 6, "md": 3}, label="删种触发阈值（%）", type="number", min=1, max=99, hint="剩余空间低于此值开始删除"),
+                col("VTextField", "target_free_percent", {"cols": 6, "md": 3}, label="目标剩余百分比（%）", type="number", min=1, max=99, hint="配合「按目标百分比删除」使用"),
+                col("VTextField", "delete_count", {"cols": 6, "md": 3}, label="单次删除资源数", type="number", min=1, hint="每次检查最多删除的资源数"),
+                col("VTextField", "watched_threshold", {"cols": 6, "md": 3}, label="标记已看进度阈值（%）", type="number", min=1, max=100, hint="播放进度达到此值标记为已观看")),
+            row(
+                col("VCronField", "check_cron", {"cols": 12, "md": 4}, label="执行周期", hint="cron 表达式，如 0 */6 * * * 表示每 6 小时"),
+                col("VSelect", "clean_downloader", {"cols": 12, "md": 8}, label="扫描下载器", items=dls, multiple=True, chips=True, clearable=True, hint="删种时扫描的下载器，留空扫描全部")),
+            divider, section("删除策略"), row(
+                col("VSwitch", "delete_by_target", {"cols": 12, "md": 4}, label="按目标百分比删除", hint="持续删除资源直到剩余空间达到目标百分比"),
+                col("VSwitch", "delete_other_versions", {"cols": 12, "md": 4}, label="删除不同版本", hint="关闭后，同片或同集有多个版本且无法确认观看版本时，保留该电影或整季"),
+                col("VSwitch", "delete_by_record", {"cols": 12, "md": 4}, label="按媒体整理记录删除", hint="优先删除整理记录中最早入库的已看资源（否则按播放缓存最早看完时间）")),
+            row(note("「删除不同版本」：删种时会检索媒体整理记录，把同一集电视剧或同一部电影的其他版本（不同分辨率、编码、字幕组、发布组等）一并删除，包括它们对应的源文件、媒体库文件、下载器种子（含辅种）及整理记录。电视剧按 tmdbid + 季 + 集号匹配，电影按 tmdbid 匹配。")),
+        ]}
 
-        # ---------- 空间清理 ----------
-        clean_form = {
-            "component": "VForm",
-            "content": [
-                section("基本设置", first=True),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "通知"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "dry_run", "label": "试运行模式", "hint": "仅在日志中显示将要删除的资源，不实际删除", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_now", "label": "立即运行一次"}}]},
-                ]},
-                divider,
-                section("清理参数"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "min_free_percent", "label": "删种触发阈值（%）", "type": "number", "min": 1, "max": 99, "hint": "剩余空间低于此值开始删除", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "target_free_percent", "label": "目标剩余百分比（%）", "type": "number", "min": 1, "max": 99, "hint": "配合「按目标百分比删除」使用", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "delete_count", "label": "单次删除资源数", "type": "number", "min": 1, "hint": "每次检查最多删除的资源数", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "watched_threshold", "label": "标记已看进度阈值（%）", "type": "number", "min": 1, "max": 100, "hint": "播放进度达到此值标记为已观看", "persistent-hint": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "check_cron", "label": "执行周期", "hint": "cron 表达式，如 0 */6 * * * 表示每 6 小时", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [{"component": "VSelect", "props": {"model": "clean_downloader", "label": "扫描下载器", "items": dls, "multiple": True, "chips": True, "clearable": True, "hint": "删种时扫描的下载器，留空扫描全部", "persistent-hint": True}}]},
-                ]},
-                divider,
-                section("删除策略"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "delete_by_target", "label": "按目标百分比删除", "hint": "持续删除资源直到剩余空间达到目标百分比", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "delete_other_versions", "label": "删除不同版本", "hint": "删种时检索整理记录，删除同一集/同一部电影的不同版本", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "delete_by_record", "label": "按媒体整理记录删除", "hint": "优先删除整理记录中最早入库的已看资源（否则按播放缓存最早看完时间）", "persistent-hint": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12}, "content": [
-                        {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-0"},
-                         "content": [{"component": "div", "props": {"class": "text-caption"}, "text": "「删除不同版本」：删种时会检索媒体整理记录，把同一集电视剧或同一部电影的其他版本（不同分辨率、编码、字幕组、发布组等）一并删除，包括它们对应的源文件、媒体库文件、下载器种子（含辅种）及整理记录。电视剧按 tmdbid + 季 + 集号匹配，电影按 tmdbid 匹配。"}]}
-                    ]},
-                ]},
-            ],
-        }
+        rss_form = {"component": "VForm", "content": [
+            section("基本设置", True), row(
+                col("VSwitch", "rss_on", {"cols": 6, "md": 3}, label="启用"), col("VSwitch", "rss_ntf", {"cols": 6, "md": 3}, label="通知"),
+                col("VSwitch", "rss_once", {"cols": 6, "md": 3}, label="立即刷新RSS"),
+                col("VSwitch", "rss_wash_mode", {"cols": 6, "md": 3}, label="洗版模式", hint="播放进度低于阈值或无播放缓存时触发洗版，只下载最早发布的版本")),
+            divider, section("识别"), row(
+                col("VSwitch", "rss_anibt_match", {"cols": 12, "md": 4}, label="AniBT 识别补强", hint="AniBT 源优先用 AniBT 的 torrent-match 解析番剧（含 bgmId 与官方标题）再识别"),
+                col("VSwitch", "rss_ai_identify", {"cols": 12, "md": 4}, label="智能助手识别兜底", hint="识别失败、无集号或季号不一致时，交给智能助手（LLM）接管识别"),
+                col("VSwitch", "rss_ai_add_words", {"cols": 12, "md": 4}, label="自动添加自定义识别词", hint="智能助手识别成功后写入识别词，下次由 MoviePilot 自行识别")),
+            row(note("识别顺序：AniBT 源先用 RSS 链接里的 bgmId 锁定番剧（Bangumi 每季一个条目，等于锁定到哪一季）与 episode 集号，没有再调用 AniBT 识别补强解析番剧，随后按季年份/发布时间把番剧锁定到 TMDB 季集；其他源用 RSS 报文标题识别。全都失败才交给智能助手（每轮最多调用一次）。智能助手使用「设定-智能助手」里配置的模型，识别成功后会按 TMDB ID 校验，并（可选）把识别词写入「设定-自定义识别词」，下次相同命名由 MoviePilot 自行识别，不再消耗智能助手额度。")),
+            row(col("VTextField", "rss_ep_gap", {"cols": 12, "md": 4}, label="集号跨度保护阈值（集）", type="number", min=0, max=999, hint="识别集号超过该季已缓最新集数达到此值即视为识别异常，0 表示关闭"), note("集号跨度保护：识别集号比播放缓存中该季最新集数大出阈值时（常见于番剧绝对集号被当成季内集号）视为识别异常，默认直接跳过下载；开启「智能助手识别兜底」时先交给智能助手复核，复核出的季集不再超跨度才继续下载，复核后仍异常则跳过并通知。", {"cols": 12, "md": 8}, "warning", "mb-0 h-100")),
+            divider, section("下载参数"), row(
+                col("VTextField", "rss_th", {"cols": 6, "md": 3}, label="洗版播放进度阈值（%）", type="number", min=1, max=100),
+                col("VTextField", "rss_sz", {"cols": 6, "md": 3}, label="种子大小过滤（GB）", placeholder="1-10"),
+                col("VCronField", "rss_cron", {"cols": 12, "md": 3}, label="执行周期"), col("VSelect", "rss_dl", {"cols": 12, "md": 3}, label="下载器", items=dls, clearable=True)),
+            row(col("VSelect", "rss_rule_group", {"cols": 12, "md": 4}, label="优先级规则组", items=groups, clearable=True, hint="留空不过滤"),
+                col("VTextField", "rss_save_path", {"cols": 12, "md": 5}, label="自定义保存路径", placeholder="留空使用默认路径", hint="支持 <storage>:<path> 格式"),
+                col("VSwitch", "rss_proxy_retry", {"cols": 12, "md": 3}, label="优先使用代理", hint="RSS 刷新与种子获取优先走系统代理，失败自动回退直连（需配置系统代理）")),
+            divider, section("RSS 源与过滤"), row(col("VTextarea", "rss_urls_anibt", {"cols": 12}, label="AniBT RSS", rows=4, hint="AniBT 番剧/订阅 RSS，一行一个。识别优先使用链接里的 bgmId 与 episode（如 /rss/anime.xml?bgmId=515759）")),
+            row(col("VTextarea", "rss_urls", {"cols": 12}, label="其他 RSS", rows=4, hint="其他站点的 RSS，一行一个")),
+            row(col("VTextField", "rss_inc", {"cols": 12, "md": 6}, label="包含(正则)", hint="示例：字幕组A|字幕组B；| 表示“或”，不区分大小写"),
+                col("VTextField", "rss_exc", {"cols": 12, "md": 6}, label="排除(正则)", hint="示例：合集|繁体|720p；命中即跳过该报文")),
+        ]}
 
-        # ---------- AniBT下载与洗版 ----------
-        rss_form = {
-            "component": "VForm",
-            "content": [
-                section("基本设置", first=True),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rss_on", "label": "启用"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rss_ntf", "label": "通知"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rss_once", "label": "立即刷新RSS"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rss_wash_mode", "label": "洗版模式", "hint": "播放进度低于阈值或无播放缓存时触发洗版，只下载最早发布的版本", "persistent-hint": True}}]},
-                ]},
-                divider,
-                section("识别"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "rss_anibt_match", "label": "AniBT 识别补强", "hint": "AniBT 源优先用 AniBT 的 torrent-match 解析番剧（含 bgmId 与官方标题）再识别", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "rss_ai_identify", "label": "智能助手识别兜底", "hint": "识别失败、无集号或季号不一致时，交给智能助手（LLM）接管识别", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "rss_ai_add_words", "label": "自动添加自定义识别词", "hint": "智能助手识别成功后写入识别词，下次由 MoviePilot 自行识别", "persistent-hint": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12}, "content": [
-                        {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-0"},
-                         "content": [{"component": "div", "props": {"class": "text-caption"}, "text": "识别顺序：AniBT 源先用 RSS 链接里的 bgmId 锁定番剧（Bangumi 每季一个条目，等于锁定到哪一季）与 episode 集号，没有再调用 AniBT 识别补强解析番剧，随后按季年份/发布时间把番剧锁定到 TMDB 季集；其他源用 RSS 报文标题识别。全都失败才交给智能助手（每轮最多调用一次）。智能助手使用「设定-智能助手」里配置的模型，识别成功后会按 TMDB ID 校验，并（可选）把识别词写入「设定-自定义识别词」，下次相同命名由 MoviePilot 自行识别，不再消耗智能助手额度。"}]}
-                    ]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "rss_ep_gap", "label": "集号跨度保护阈值（集）", "type": "number", "min": 0, "max": 999, "hint": "识别集号超过该季已缓最新集数达到此值即视为识别异常，0 表示关闭", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
-                        {"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "density": "compact", "class": "mb-0 h-100"},
-                         "content": [{"component": "div", "props": {"class": "text-caption"}, "text": "集号跨度保护：识别集号比播放缓存中该季最新集数大出阈值时（常见于番剧绝对集号被当成季内集号）视为识别异常，默认直接跳过下载；开启「智能助手识别兜底」时先交给智能助手复核，复核出的季集不再超跨度才继续下载，复核后仍异常则跳过并通知。"}]}
-                    ]},
-                ]},
-                divider,
-                section("下载参数"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "rss_th", "label": "洗版播放进度阈值（%）", "type": "number", "min": 1, "max": 100}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "rss_sz", "label": "种子大小过滤（GB）", "placeholder": "1-10"}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "rss_cron", "label": "执行周期"}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSelect", "props": {"model": "rss_dl", "label": "下载器", "items": dls, "clearable": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSelect", "props": {"model": "rss_rule_group", "label": "优先级规则组", "items": groups, "clearable": True, "hint": "留空不过滤", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [{"component": "VTextField", "props": {"model": "rss_save_path", "label": "自定义保存路径", "placeholder": "留空使用默认路径", "hint": "支持 <storage>:<path> 格式", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rss_proxy_retry", "label": "优先使用代理", "hint": "RSS 刷新与种子获取优先走系统代理，失败自动回退直连（需配置系统代理）", "persistent-hint": True}}]},
-                ]},
-                divider,
-                section("RSS 源与过滤"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "rss_urls_anibt", "label": "AniBT RSS", "rows": 4, "hint": "AniBT 番剧/订阅 RSS，一行一个。识别优先使用链接里的 bgmId 与 episode（如 /rss/anime.xml?bgmId=515759）", "persistent-hint": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "rss_urls", "label": "其他 RSS", "rows": 4, "hint": "其他站点的 RSS，一行一个", "persistent-hint": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VTextField", "props": {"model": "rss_inc", "label": "包含(正则)", "hint": "示例：字幕组A|字幕组B；| 表示“或”，不区分大小写", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VTextField", "props": {"model": "rss_exc", "label": "排除(正则)", "hint": "示例：合集|繁体|720p；命中即跳过该报文", "persistent-hint": True}}]},
-                ]},
-            ],
-        }
-
-        # ---------- 种子自动重命名 ----------
-        rename_form = {
-            "component": "VForm",
-            "content": [
-                section("基本设置", first=True),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rename_on", "label": "启用"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rss_rename_listen", "label": "监听RSS下载", "hint": "开启后 AniBT下载与洗版板块添加种子到下载器时自动触发重命名", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rename_listen_native", "label": "监听本地下载", "hint": "开启后 MoviePilot 搜索/订阅等添加下载时自动触发重命名（识别结果不写入插件独立缓存）", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rename_once", "label": "立即运行一次"}}]},
-                    {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "rename_skip_tagged", "label": "跳过已处理种子", "hint": "重命名成功后打标签，下次跳过，避免重复识别与改名", "persistent-hint": True}}]},
-                ]},
-                divider,
-                section("执行参数"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "rename_cron", "label": "执行周期", "hint": "cron 表达式，如 0 */12 * * * 表示每 12 小时", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [{"component": "VSelect", "props": {"model": "rename_downloader", "label": "扫描下载器", "items": dls, "multiple": True, "chips": True, "clearable": True, "hint": "仅 qBittorrent 支持改显示名，留空扫描全部", "persistent-hint": True}}]},
-                    {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "rename_tag", "label": "已处理标签", "placeholder": "SC-renamed", "hint": "重命名后写入下载器的标签", "persistent-hint": True}}]},
-                ]},
-                divider,
-                section("重命名模板"),
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextarea", "props": {"model": "rename_format", "label": "重命名格式", "rows": 3, "hint": "Jinja2 模板，可用变量见下方说明", "persistent-hint": True}}]},
-                ]},
-                {"component": "VRow", "props": {"dense": True}, "content": [
-                    {"component": "VCol", "props": {"cols": 12}, "content": [
-                        {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-0"},
-                         "content": [{"component": "div", "props": {"class": "text-caption"}, "text": "识别时优先使用插件识别缓存（识别成功正缓存 → 本地识别缓存 → TMDB API），仅修改下载器中种子的显示名称，不会改动磁盘文件与保存路径（当前仅支持 qBittorrent；Transmission 因改名会重命名磁盘文件，暂不处理）。模板变量与主程序整理完全一致（复用主程序命名字典）：title、name、en_name、original_title、year、title_year、season（数字）、season_fmt（S01）、episode（数字）、season_episode（S01E01）、part、customization、edition、videoFormat（分辨率）、resourceType、effect、releaseGroup、videoCodec、audioCodec。识别失败的种子保持原名不变。"}]}
-                    ]},
-                ]},
-            ],
-        }
+        rename_form = {"component": "VForm", "content": [
+            section("基本设置", True), row(
+                col("VSwitch", "rename_on", {"cols": 6, "md": 3}, label="启用"),
+                col("VSwitch", "rss_rename_listen", {"cols": 6, "md": 3}, label="监听RSS下载", hint="开启后 AniBT下载与洗版板块添加种子到下载器时自动触发重命名"),
+                col("VSwitch", "rename_listen_native", {"cols": 6, "md": 3}, label="监听本地下载", hint="开启后 MoviePilot 搜索/订阅等添加下载时自动触发重命名（识别结果不写入插件独立缓存）"),
+                col("VSwitch", "rename_once", {"cols": 6, "md": 3}, label="立即运行一次"),
+                col("VSwitch", "rename_skip_tagged", {"cols": 6, "md": 3}, label="跳过已处理种子", hint="重命名成功后打标签，下次跳过，避免重复识别与改名")),
+            divider, section("执行参数"), row(
+                col("VCronField", "rename_cron", {"cols": 12, "md": 4}, label="执行周期", hint="cron 表达式，如 0 */12 * * * 表示每 12 小时"),
+                col("VSelect", "rename_downloader", {"cols": 12, "md": 5}, label="扫描下载器", items=dls, multiple=True, chips=True, clearable=True, hint="仅 qBittorrent 支持改显示名，留空扫描全部"),
+                col("VTextField", "rename_tag", {"cols": 12, "md": 3}, label="已处理标签", placeholder="SC-renamed", hint="重命名后写入下载器的标签")),
+            divider, section("重命名模板"), row(col("VTextarea", "rename_format", {"cols": 12}, label="重命名格式", rows=3, hint="Jinja2 模板，可用变量见下方说明")),
+            row(note("识别时优先使用插件识别缓存（识别成功正缓存 → 本地识别缓存 → TMDB API），仅修改下载器中种子的显示名称，不会改动磁盘文件与保存路径（当前仅支持 qBittorrent；Transmission 因改名会重命名磁盘文件，暂不处理）。模板变量与主程序整理完全一致（复用主程序命名字典）：title、name、en_name、original_title、year、title_year、season（数字）、season_fmt（S01）、episode（数字）、season_episode（S01E01）、part、customization、edition、videoFormat（分辨率）、resourceType、effect、releaseGroup、videoCodec、audioCodec。识别失败的种子保持原名不变。")),
+        ]}
 
         return [
             {
@@ -1183,28 +1058,7 @@ class SpaceCleaner(_PluginBase):
                     {"component": "VWindowItem", "props": {"value": "rename"}, "content": [rename_form]},
                 ],
             },
-        ], {
-            "_active_tab": "clean",
-            "enabled": False, "min_free_percent": 10,
-            "delete_by_target": False, "target_free_percent": 20,
-            "delete_count": 1, "check_cron": "0 */6 * * *",
-            "dry_run": False, "delete_other_versions": True, "delete_by_record": False, "notify": True,
-            "clean_downloader": [], "run_now": False,
-            "pb_filter_watched": True, "watched_threshold": 85,
-            "rss_on": False, "rss_cron": "*/30 * * * *", "rss_urls": "", "rss_urls_anibt": "",
-            "rss_dl": "", "rss_rule_group": "", "rss_sz": "", "rss_inc": "", "rss_exc": "",
-            "rss_once": False, "rss_ntf": True, "rss_th": 85, "rss_wash_mode": False,
-            "rss_ai_identify": False, "rss_ai_add_words": True,
-            "rss_anibt_match": False,
-            "rss_ep_gap": 12,
-            "rss_proxy_retry": True, "rss_save_path": "",
-            "rename_on": False, "rename_cron": "0 */12 * * *", "rename_downloader": [],
-            "rename_format": ("{{ title }}{% if year %} ({{ year }}){% endif %}"
-                              "{% if season_episode %} - {{season_episode}}{% endif %}"),
-            "rename_once": False, "rss_rename_listen": False,
-            "rename_listen_native": False,
-            "rename_skip_tagged": True, "rename_tag": "SC-renamed",
-        }
+        ], dict(self._config_defaults(), _active_tab="clean", rss_cron="*/30 * * * *", rename_cron="0 */12 * * *")
 
     # ==================== 详情页 ====================
 
@@ -1334,14 +1188,8 @@ class SpaceCleaner(_PluginBase):
     def _danger_btn(self, view: dict, action: str, path: str, text: str, icon: str) -> dict:
         """危险操作按钮：首次点击进入待确认状态，再次点击才真正执行。"""
         if self._arm_pending(view, action):
-            return {"component": "VBtn",
-                    "props": {"size": "small", "variant": "flat", "color": "error",
-                              "prepend-icon": "mdi-alert-circle", "class": "text-none"},
-                    "text": f"确认{text}", "events": self._page_api(path, confirm=1)}
-        return {"component": "VBtn",
-                "props": {"size": "small", "variant": "tonal", "color": "error",
-                          "prepend-icon": icon, "class": "text-none"},
-                "text": text, "events": self._page_api(path)}
+            return self._btn(f"确认{text}", path, "error", "mdi-alert-circle", variant="flat", confirm=1)
+        return self._btn(text, path, "error", icon)
 
     # 图标按钮：详情页渲染器总会给组件传入默认插槽，Vuetify 的 VBtn 只在「没有默认插槽」
     # 时才渲染 icon 属性，独立 VIcon 节点也会把插槽里的空文本当成图标名，两者都会渲染成空白。
@@ -1405,21 +1253,32 @@ class SpaceCleaner(_PluginBase):
         for record in raw or []:
             if not isinstance(record, dict):
                 continue
-            try:
-                progress = float(record.get("p", 0) or 0)
-            except (TypeError, ValueError):
-                progress = 0.0
-            season = self._to_int(record.get("s"), 0, 0)
-            episode = self._to_int(record.get("e"), 0, 0)
+            progress = playback_progress(record.get("p"))
+            playback_key = PlaybackKey.parse(record.get("k"))
+            if playback_key and playback_key.kind == PlaybackKind.TV:
+                season, episode = playback_key.season or 0, playback_key.episode or 0
+            elif playback_key:
+                season = episode = 0
+            else:
+                season = self._to_int(record.get("s"), 0, 0)
+                episode = self._to_int(record.get("e"), 0, 0)
             name = self._normalize_cached_name(str(record.get("n") or ""), season, episode)
             title = re.sub(r"\s+S\d{2}E\d{2}\s*.*$", "", name).strip() or name
             key = str(record.get("k") or "")
-            tmdb_id = key.split(":")[0] if ":" in key else ""
-            is_episode = season > 0 and episode > 0
+            tmdb_id = str(playback_key.tmdb_id) if playback_key else ""
+            is_episode = bool((playback_key and playback_key.kind == PlaybackKind.TV)
+                              or (not playback_key and season > 0 and episode > 0))
+            episode_label = (playback_key.label if playback_key and is_episode else
+                             f"S{season:02d}E{episode:02d}" if is_episode else
+                             playback_key.label if playback_key else "未知")
+            if is_episode and (not season or not episode):
+                label = playback_key.label
+                name = self._normalize_cached_name(name, season, episode) if season and episode else f"{name} {label}"
+                title = re.sub(r"\s+S\d{2}E\d{2}\s*.*$", "", name).strip() or name
             items.append({
                 "k": key,
                 "title": title,
-                "se": f"S{season:02d}E{episode:02d}" if is_episode else "电影",
+                "se": episode_label,
                 "is_movie": not is_episode,
                 "tmdb_id": tmdb_id if tmdb_id.isdigit() else "",
                 "progress": progress,
@@ -1464,10 +1323,12 @@ class SpaceCleaner(_PluginBase):
         items = []
         records = self._load_rss_washed(self.get_data("rss_washed"))
         for key, cached_title in reversed(list(records.items())):
-            tmdb_id, _, se = key.partition(":")
+            parsed = PlaybackKey.parse(key)
+            tmdb_id = str(parsed.tmdb_id) if parsed else key.partition(":")[0]
+            se = parsed.label if parsed else key.partition(":")[2]
             items.append({"title": (cached_title or "").strip()
                                    or titles.get(tmdb_id) or f"TMDB {tmdb_id}",
-                          "se": "电影" if se.upper() == "M" else (se or "-"),
+                          "se": se or "-",
                           "tmdb": tmdb_id})
         return items
 
@@ -1910,69 +1771,44 @@ class SpaceCleaner(_PluginBase):
             props["title"] = title
         return {"component": "div", "props": props, "text": text}
 
+    def _cache_table(self, kind: str, entries: list, limit: int) -> list:
+        success = kind == "success"
+        label = "识别成功缓存" if success else "识别失败缓存"
+        flex = f"flex: 1 1 {140 if success else 200}px; min-width: 0;"
+        columns = [("解析名称", "key", flex), ("标题", "title", flex) if success else ("原始名称", "name", flex)]
+        if success:
+            columns.extend([("年份", "year", "width: 70px;"), ("类型", "media_type", "width: 80px;"),
+                            ("TMDB ID", "tmdb_id", "width: 100px;")])
+        header = [self._page_cache_cell(title, style) for title, _, style in columns]
+        header.append(self._page_cache_cell("操作", "width: 56px; text-align: right;"))
+        rows = [{"component": "div", "content": header,
+                 "props": {"class": "d-flex align-center px-3 py-1 text-caption text-medium-emphasis border-b"}}]
+        for item in reversed(entries):
+            cells = []
+            for _, field, style in columns:
+                value = str(item.get(field) or "")
+                if not value and field in ("year", "media_type"):
+                    value = "-"
+                cells.append(self._page_cache_cell(value, style, value if style == flex else ""))
+            rows.append(self._page_cache_row(cells, str(item.get("key") or ""), kind, f"删除这条{label}"))
+        if not entries:
+            rows.append({"component": "div", "text": f"暂无{label}",
+                         "props": {"class": "pa-6 text-center text-body-2 text-medium-emphasis"}})
+        toolbar = [
+            {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": label},
+            self._chip(f"{len(entries)} / {limit}", color="success" if success else "warning"),
+            {"component": "div", "props": {"style": "flex: 1 1 auto;"}},
+            self._btn("清空", "cache_clear", color="error", icon="mdi-delete-outline", kind=kind),
+        ]
+        classes = f"d-flex flex-wrap align-center ga-2 px-3 pt-{3 if success else 2} pb-2"
+        return [{"component": "div", "props": {"class": classes}, "content": toolbar},
+                {"component": "div", "content": rows}]
+
     def _page_tab_cache(self, view: dict, success_cache: List[dict], negative_cache: List[dict]) -> List[dict]:
-        success_rows = [{"component": "div",
-                         "props": {"class": "d-flex align-center px-3 py-1 text-caption "
-                                            "text-medium-emphasis border-b"},
-                         "content": [
-                             self._page_cache_cell("解析名称", "flex: 1 1 140px; min-width: 0;"),
-                             self._page_cache_cell("标题", "flex: 1 1 140px; min-width: 0;"),
-                             self._page_cache_cell("年份", "width: 70px;"),
-                             self._page_cache_cell("类型", "width: 80px;"),
-                             self._page_cache_cell("TMDB ID", "width: 100px;"),
-                             self._page_cache_cell("操作", "width: 56px; text-align: right;"),
-                         ]}]
-        for item in reversed(success_cache or []):
-            key = str(item.get("key") or "")
-            title = str(item.get("title") or "")
-            success_rows.append(self._page_cache_row([
-                self._page_cache_cell(key, "flex: 1 1 140px; min-width: 0;", key),
-                self._page_cache_cell(title, "flex: 1 1 140px; min-width: 0;", title),
-                self._page_cache_cell(str(item.get("year") or "") or "-", "width: 70px;"),
-                self._page_cache_cell(str(item.get("media_type") or "") or "-", "width: 80px;"),
-                self._page_cache_cell(str(item.get("tmdb_id") or ""), "width: 100px;"),
-            ], key, "success", "删除这条识别成功缓存"))
-        if not success_cache:
-            success_rows.append({"component": "div",
-                                 "props": {"class": "pa-6 text-center text-body-2 text-medium-emphasis"},
-                                 "text": "暂无识别成功缓存"})
-
-        negative_rows = [{"component": "div",
-                          "props": {"class": "d-flex align-center px-3 py-1 text-caption "
-                                             "text-medium-emphasis border-b"},
-                          "content": [
-                              self._page_cache_cell("解析名称", "flex: 1 1 200px; min-width: 0;"),
-                              self._page_cache_cell("原始名称", "flex: 1 1 200px; min-width: 0;"),
-                              self._page_cache_cell("操作", "width: 56px; text-align: right;"),
-                          ]}]
-        for item in reversed(negative_cache or []):
-            key = str(item.get("key") or "")
-            name = str(item.get("name") or "")
-            negative_rows.append(self._page_cache_row([
-                self._page_cache_cell(key, "flex: 1 1 200px; min-width: 0;", key),
-                self._page_cache_cell(name, "flex: 1 1 200px; min-width: 0;", name),
-            ], key, "negative", "删除这条识别失败缓存"))
-        if not negative_cache:
-            negative_rows.append({"component": "div",
-                                  "props": {"class": "pa-6 text-center text-body-2 text-medium-emphasis"},
-                                  "text": "暂无识别失败缓存"})
-
-        blocks = [
-            {"component": "div", "props": {"class": "d-flex flex-wrap align-center ga-2 px-3 pt-3 pb-2"}, "content": [
-                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": "识别成功缓存"},
-                self._chip(f"{len(success_cache or [])} / {self._api_recognize_success_cache_max}", color="success"),
-                {"component": "div", "props": {"style": "flex: 1 1 auto;"}},
-                self._btn("清空", "cache_clear", color="error", icon="mdi-delete-outline", kind="success"),
-            ]},
-            {"component": "div", "content": success_rows},
+        return [
+            *self._cache_table("success", success_cache or [], self._api_recognize_success_cache_max),
             {"component": "VDivider", "props": {"class": "my-2"}},
-            {"component": "div", "props": {"class": "d-flex flex-wrap align-center ga-2 px-3 pt-2 pb-2"}, "content": [
-                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": "识别失败缓存"},
-                self._chip(f"{len(negative_cache or [])} / {self._api_recognize_cache_max}", color="warning"),
-                {"component": "div", "props": {"style": "flex: 1 1 auto;"}},
-                self._btn("清空", "cache_clear", color="error", icon="mdi-delete-outline", kind="negative"),
-            ]},
-            {"component": "div", "content": negative_rows},
+            *self._cache_table("negative", negative_cache or [], self._api_recognize_cache_max),
             {"component": "div", "props": {"class": "pa-3"}, "content": [
                 {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact"},
                  "content": [self._caption("识别顺序：MoviePilot 本地缓存 → 识别成功缓存 → 识别失败缓存（命中则跳过）→ "
@@ -1981,7 +1817,6 @@ class SpaceCleaner(_PluginBase):
                                            "新增自定义识别词后建议清空识别失败缓存。")]},
             ]},
         ]
-        return blocks
 
     # ==================== 缓存管理 ====================
 
@@ -2003,88 +1838,80 @@ class SpaceCleaner(_PluginBase):
             self._cached_space_time = now
         return info
 
-    def _list_raw_torrents(self) -> Optional[List[RawTorrent]]:
-        """直接从下载器原生接口读取种子列表，避开统一接口的逐种子名称识别。
+    @staticmethod
+    def _native_torrent(service, name: str, torrent) -> RawTorrent:
+        """用宿主的下载器路径映射还原存储路径，保留原始哈希供实际请求使用。"""
+        if service.type.lower() == "transmission":
+            torrent_hash = torrent.hashString
+            title = (torrent.name or "").strip()
+            size = torrent.total_size
+            directory, content = torrent.download_dir, None
+        else:
+            torrent_hash = torrent.get("hash")
+            title = (torrent.get("name") or "").strip()
+            size = torrent.get("total_size") or torrent.get("size")
+            directory, content = torrent.get("save_path"), torrent.get("content_path")
+        if not CleaningPlanner.hash_key(torrent_hash):
+            raise DeletionPlanError("下载器任务缺少哈希")
+        if not content and directory and title:
+            content = Path(directory) / title
 
-        任一选中下载器取种失败或类型不支持时返回 None，由调用方整体回退到
-        统一接口：只拿到部分下载器的数据会让辅种漏检、并误报「不在扫描范围」。
-        """
+        def mapped(value):
+            if not value:
+                return ""
+            path = service.module.normalize_return_path(Path(value), name)
+            if not path:
+                raise DeletionPlanError("无法还原下载器路径")
+            return str(path)
+
+        return RawTorrent(torrent_hash, title, int(size or 0), mapped(directory), mapped(content), name)
+
+    def _list_raw_torrents(self, downloaders: Optional[List[str]] = None) -> List[RawTorrent]:
+        """所有启用实例均参与归属检查。清理范围只限制删除，不能遮蔽冲突。"""
+        selected = self._clean_downloader if downloaders is None else downloaders
         try:
-            services = DownloaderHelper().get_services(name_filters=self._clean_downloader or None)
-        except Exception as e:
-            logger.debug(f"SC 获取下载器实例失败，回退统一接口: {str(e)}")
-            return None
-        if not services:
-            return None
-        result: List[RawTorrent] = []
-        for name, service in services.items():
-            instance = getattr(service, "instance", None)
-            if not instance:
-                return None
-            try:
-                if instance.is_inactive():
-                    logger.warning(f"SC 下载器 {name} 未连接，跳过扫描")
-                    continue
-            except Exception:
-                pass
-            service_type = (getattr(service, "type", "") or "").lower()
-            if service_type not in ("qbittorrent", "transmission"):
-                logger.debug(f"SC 下载器 {name} 类型 {service_type} 不支持原生取种，回退统一接口")
-                return None
-            try:
-                torrents, err = instance.get_torrents()
-            except Exception as e:
-                logger.warning(f"SC 下载器 {name} 原生取种失败，回退统一接口: {str(e)}")
-                return None
-            if err:
-                logger.warning(f"SC 下载器 {name} 原生取种返回异常，回退统一接口")
-                return None
-            for t in torrents or []:
-                if service_type == "qbittorrent":
-                    torrent_hash = t.get("hash")
-                    if not torrent_hash:
-                        continue
-                    result.append(RawTorrent(
-                        torrent_hash=torrent_hash,
-                        name=(t.get("name") or "").strip(),
-                        size=int(t.get("total_size") or t.get("size") or 0),
-                        save_path=str(t.get("save_path") or ""),
-                        content_path=str(t.get("content_path") or ""),
-                        downloader=name,
-                    ))
-                else:
-                    torrent_hash = getattr(t, "hashString", None)
-                    if not torrent_hash:
-                        continue
-                    download_dir = str(getattr(t, "download_dir", "") or "")
-                    torrent_name = (getattr(t, "name", "") or "").strip()
-                    result.append(RawTorrent(
-                        torrent_hash=torrent_hash,
-                        name=torrent_name,
-                        size=int(getattr(t, "total_size", 0) or 0),
-                        save_path=download_dir,
-                        content_path=str(Path(download_dir) / torrent_name) if download_dir and torrent_name else "",
-                        downloader=name,
-                    ))
-        return result
+            helper = DownloaderHelper()
+            services = helper.get_services()
+            if not services or not set(selected or []) <= services.keys() or set(helper.get_configs()) != set(services):
+                raise DeletionPlanError("下载器未全部就绪")
+            result = []
+            for name, service in services.items():
+                if service.type.lower() not in ("qbittorrent", "transmission", "rtorrent"):
+                    raise DeletionPlanError("无法核实下载器的原生任务列表")
+                if not service.instance or service.instance.is_inactive():
+                    raise DeletionPlanError("下载器未连接")
+                torrents, err = service.instance.get_torrents()
+                # qbittorrentapi 返回的 TorrentInfoList 基于 UserList。
+                if err or not isinstance(torrents, Sequence) or isinstance(torrents, (str, bytes, bytearray)):
+                    raise DeletionPlanError("下载器返回的任务列表不完整")
+                result.extend(self._native_torrent(service, name, t) for t in torrents)
+            return result
+        except DeletionPlanError:
+            raise
+        except Exception as exc:
+            raise DeletionPlanError("无法读取下载器的完整原生快照") from exc
 
     def _get_cached_torrents(self, chain: ChainBase) -> List[Any]:
         now = time.time()
         if self._all_torrents_cache is not None and now - self._all_torrents_cache_time < self._torrents_cache_ttl:
             return self._all_torrents_cache
         start = time.time()
-        all_t: Optional[List[Any]] = self._list_raw_torrents()
-        source = "下载器原生接口"
-        if all_t is None:
-            # 回退路径：统一接口会对每个种子做一次 MetaInfo 名称识别，CPU 开销明显
-            source = "MoviePilot 统一接口"
-            all_t = []
-            for dl in (self._clean_downloader or [None]):
-                all_t.extend(chain.list_torrents(downloader=dl or None, include_all_tags=True) or [])
-        logger.info(f"SC 已获取下载器种子 {len(all_t)} 个（{source}，耗时 {time.time() - start:.1f}s）")
+        all_t = self._list_raw_torrents(self._clean_downloader)
+        logger.info(f"SC 已获取下载器种子 {len(all_t)} 个（原生接口，耗时 {time.time() - start:.1f}s）")
         self._all_torrents_cache = all_t
         self._all_torrents_cache_time = now
         return all_t
+
+    def _fresh_torrent_index(self, chain: ChainBase, downloaders: list[str]) -> dict:
+        """删除前重新读取完整种子集合；无法完整读取时拒绝建立可执行计划。
+
+        本索引只供本次删除单元的预检与删种步骤共用，不复用列表缓存；预览仍可以使用
+        缓存快照，但它不会授权之后的真实删除。
+        """
+        torrents = self._list_raw_torrents(downloaders)
+        if torrents is None:
+            raise DeletionPlanError("无法确认下载器任务快照")
+        return CleaningPlanner.build_torrent_index(torrents)
 
     def _start_thread(self, target, name: str, *args,
                       stop_event: threading.Event | None = None, **kwargs) -> threading.Thread:
@@ -2114,7 +1941,6 @@ class SpaceCleaner(_PluginBase):
         with self._thread_lock:
             self._stop_event.set()
         deadline = time.monotonic() + self._stop_wait_seconds
-        self._scheduler_running = False
         if self._scheduler_event:
             self._scheduler_event.set()
         if self._scheduler_thread and self._scheduler_thread.is_alive():
@@ -2123,8 +1949,10 @@ class SpaceCleaner(_PluginBase):
         if not scheduler_alive:
             self._scheduler_thread = None
             self._scheduler_event = None
-        self._stop_rss_scheduler()
-        self._stop_rename_scheduler()
+        self._shutdown(self._rss_s)
+        self._rss_s = None
+        self._shutdown(self._rename_s)
+        self._rename_s = None
         while True:
             with self._thread_lock:
                 alive = [t for t in self._threads if t.is_alive()]
@@ -2146,28 +1974,17 @@ class SpaceCleaner(_PluginBase):
             return False
         return True
 
-    def _stop_rss_scheduler(self):
-        if self._rss_s:
-            try:
-                self._rss_s.shutdown(wait=False)
-            except Exception:
-                pass
-            self._rss_s = None
-
-    def _stop_rename_scheduler(self):
-        if self._rename_s:
-            try:
-                self._rename_s.shutdown(wait=False)
-            except Exception:
-                pass
-            self._rename_s = None
+    @staticmethod
+    def _shutdown(scheduler):
+        if scheduler:
+            with suppress(Exception):
+                scheduler.shutdown(wait=False)
 
     # ==================== 空间清理调度 ====================
 
     def _start_scheduler(self) -> None:
         if self._scheduler_thread and self._scheduler_thread.is_alive():
             return
-        self._scheduler_running = True
         event = threading.Event()
         self._scheduler_event = event
         self._scheduler_thread = threading.Thread(target=self._scheduler_loop, args=(event,), daemon=True,
@@ -2176,28 +1993,16 @@ class SpaceCleaner(_PluginBase):
 
     def _scheduler_loop(self, event: threading.Event) -> None:
         from apscheduler.schedulers.background import BackgroundScheduler
-        from apscheduler.triggers.cron import CronTrigger
         scheduler = BackgroundScheduler(timezone=settings.TZ)
         cron = (self._check_cron or "").strip() or "0 */6 * * *"
         try:
-            try:
-                trigger = CronTrigger.from_crontab(cron)
-            except Exception as exc:
-                logger.error(f"SC 执行周期表达式无效（{cron}）: {exc}，回退为 0 */6 * * *")
-                cron = "0 */6 * * *"
-                trigger = CronTrigger.from_crontab(cron)
-            scheduler.add_job(self._start_thread, trigger, args=(self._check_and_clean, "SC-CleanScheduled"),
-                              kwargs={"stop_event": self._stop_event})
-            scheduler.start()
+            self._register_job(scheduler, cron, "0 */6 * * *", self._check_and_clean, "SC-CleanScheduled", "SC")
             # 用本地 event 等待，避免 stop_service 把 _scheduler_event 置 None 后空指针
             event.wait()
         except Exception as e:
             logger.error(f"SC 定时任务启动失败: {str(e)}")
         finally:
-            try:
-                scheduler.shutdown(wait=False)
-            except Exception:
-                pass
+            self._shutdown(scheduler)
 
     def _run_now_task(self) -> None:
         logger.info("SC 开始立即清理...")
@@ -2235,7 +2040,9 @@ class SpaceCleaner(_PluginBase):
         for item in (self.systemconfig.get("Directories") or []):
             if not isinstance(item, dict):
                 continue
-            for key in ("download_path", "library_path"):
+            for key, storage in (("download_path", "storage"), ("library_path", "library_storage")):
+                if (item.get(storage) or "local") != "local":
+                    continue
                 path = str(item.get(key) or "").strip()
                 if path:
                     p = Path(path)
@@ -2243,16 +2050,23 @@ class SpaceCleaner(_PluginBase):
                         dirs.append(p)
         return dirs
 
+    def _planner_configured_dirs(self) -> List[Path]:
+        """在未装配宿主目录服务的兼容调用中按无配置目录处理。"""
+        try:
+            return self._configured_dirs()
+        except Exception:
+            return []
+
     def _get_space_info(self) -> Optional[Dict[str, float]]:
         try:
             all_dirs = self._configured_dirs()
-            if not all_dirs:
+            if not all_dirs or any(not path.is_dir() for path in all_dirs):
                 # 没有配置目录时不能回退到容器配置卷：那会把配置卷的剩余空间当成
                 # 媒体盘空间，配置卷紧张时误删资源、宽裕时媒体盘满了也不清理。
                 logger.warning("SC 未读取到下载/媒体库目录配置，无法获取磁盘空间，跳过清理")
                 return None
             total_space, free_space = SystemUtils.space_usage(all_dirs)
-            if total_space == 0:
+            if not 0 <= free_space <= total_space or total_space <= 0:
                 return None
             free_percent = (free_space / total_space) * 100
             return {"total_gb": total_space / (1024 ** 3), "free_gb": free_space / (1024 ** 3),
@@ -2260,6 +2074,12 @@ class SpaceCleaner(_PluginBase):
         except Exception as e:
             logger.error(f"获取磁盘空间失败: {str(e)}")
             return None
+
+    @staticmethod
+    def _space_free_percent(space_info: Optional[Dict[str, float]]) -> Optional[float]:
+        """零剩余空间有效，缺失、越界和非数值读数都不能用来触发清理。"""
+        value = (space_info or {}).get("free_percent")
+        return value if type(value) in (int, float) and 0 <= value <= 100 else None
 
     def _check_and_clean(self) -> None:
         stop_event = self._stop_event
@@ -2274,9 +2094,9 @@ class SpaceCleaner(_PluginBase):
                 logger.info("SC 已收到停止信号，跳过本次清理")
                 return
             si = self._get_cached_space_info()
-            if stop_event.is_set() or not si:
+            free_pct = self._space_free_percent(si)
+            if stop_event.is_set() or free_pct is None:
                 return
-            free_pct = si["free_percent"]
             if free_pct >= self._min_free_percent:
                 logger.info(f"空间充足 {free_pct:.1f}% >= {self._min_free_percent}%，跳过")
                 return
@@ -2297,18 +2117,21 @@ class SpaceCleaner(_PluginBase):
             "unit_delete_interval": float(self._unit_delete_interval),
             "stop_event": self._stop_event,
             "clean_downloader": list(self._clean_downloader),
+            "refresh_torrent_index": False,
         }
 
     def _clean_resources(self, space_info: Dict[str, float]) -> None:
         opts = self._snapshot_run_options()
+        # 预览使用候选收集时的轻量快照；实际删除单元每次都在任何副作用前重新读取。
+        opts["refresh_torrent_index"] = not opts["dry_run"]
         stop_event = opts["stop_event"]
         if stop_event.is_set():
             return
         # 先与插件数据对齐：详情页的删除/清空可能由另一个插件实例写库，
         # 调度线程若沿用旧的内存播放缓存会按已删除的记录继续删资源。
         self._sync_pb_from_data()
-        # 清理无对应整理记录的失效播放缓存，避免其干扰后续判断
-        self._prune_orphan_pb()
+        if not opts["dry_run"]:
+            self._prune_orphan_pb()
         if stop_event.is_set():
             return
         chain = self._get_chain()
@@ -2318,14 +2141,18 @@ class SpaceCleaner(_PluginBase):
         md = opts["delete_count"] if (not opts["delete_by_target"] or opts["dry_run"]) else 0
         fr = ""
         # 删除单元的收集与排序逻辑与详情页「试运行」预览共用，保证预览顺序与真实清理一致
-        delete_units = self._collect_delete_units(downloaders=opts["clean_downloader"])
+        delete_units = self._collect_delete_units(downloaders=opts["clean_downloader"],
+                                                  delete_other_versions=opts["delete_other_versions"])
         if not delete_units:
             return
 
-        # 一轮清理只拉取一次下载器种子列表并建索引：种子名解析（MetaInfo + 自定义识别词）
-        # 是 CPU 密集操作，每个删除单元重复全量拉取会造成明显的 CPU 峰值。
-        # 删种后由 _delete_downloader_torrents 从索引与缓存中剔除已删 hash，保持数据新鲜。
-        torrent_index = self._build_torrent_index(self._get_cached_torrents(chain))
+        # 试运行可以复用列表，实际执行逐单元核验下载器和可用空间。
+        try:
+            torrent_index = (None if opts["refresh_torrent_index"] else
+                             self._build_torrent_index(self._get_cached_torrents(chain)))
+        except DeletionPlanError as exc:
+            logger.warning(f"SC 试运行中止: {exc}")
+            return
         for unit in delete_units:
             if stop_event.is_set():
                 logger.info("SC 收到停止信号，结束本轮清理")
@@ -2335,23 +2162,26 @@ class SpaceCleaner(_PluginBase):
                 fr = "limit"
                 break
             # 完全删除上一个资源后强制刷新空间信息，再检查是否达到目标，避免缓存旧值导致多删
-            cs = self._get_cached_space_info()
+            self._cached_space_info = None
+            cs = space_info if opts["dry_run"] else self._get_cached_space_info()
             if stop_event.is_set():
                 fr = "stopped"
                 break
             # 试运行不会真正释放空间，跳过空间达标判断，否则首轮就会误判为已达标
-            if cs and not opts["dry_run"]:
-                if opts["delete_by_target"] and cs["free_percent"] >= self._target_free_percent:
-                    logger.info(f"SC 空间已达到目标阈值 {self._target_free_percent}% (当前 {cs['free_percent']:.1f}%)，停止清理")
-                    fr = "space_ok"
+            if not opts["dry_run"]:
+                free_pct = self._space_free_percent(cs)
+                if free_pct is None:
+                    logger.warning("SC 无法确认当前剩余空间，停止本轮清理")
+                    fr = "space_unknown"
                     break
-                if not opts["delete_by_target"] and cs["free_percent"] >= self._min_free_percent:
-                    logger.info(f"SC 空间已恢复至触发阈值 {self._min_free_percent}% (当前 {cs['free_percent']:.1f}%)，停止清理")
+                threshold = self._target_free_percent if opts["delete_by_target"] else self._min_free_percent
+                if free_pct >= threshold:
+                    logger.info(f"SC 剩余空间 {free_pct:.1f}% 已达阈值 {threshold}%，停止清理")
                     fr = "space_ok"
                     break
             # 完整删除一个资源（种子+文件+记录），删除完成后立即使空间缓存失效，
             # 下一次循环重新查询真实剩余空间，达标即停，否则继续删除下一个
-            if self._delete_unit(unit, chain, cs or space_info, torrent_index, options=opts):
+            if self._delete_unit(unit, chain, cs, torrent_index, options=opts):
                 dc += 1
             else:
                 failed += 1
@@ -2359,7 +2189,7 @@ class SpaceCleaner(_PluginBase):
             # 单元之间稍作停顿，把删种/删文件/清目录带来的瞬时占用摊平
             if not opts["dry_run"] and opts["unit_delete_interval"] > 0:
                 stop_event.wait(opts["unit_delete_interval"])
-        reason = {"limit": "达到单次删除数量上限", "space_ok": "空间已达标",
+        reason = {"limit": "达到单次删除数量上限", "space_ok": "空间已达标", "space_unknown": "空间查询失败",
                   "stopped": "收到停止信号"}.get(fr, "已处理全部候选资源")
         logger.info(f"SC 清理完成，成功 {dc} 个资源，失败或跳过 {failed} 个（{reason}）")
 
@@ -2370,28 +2200,37 @@ class SpaceCleaner(_PluginBase):
         与空间阈值无关，空间充足时同样给出候选列表，方便随时确认删除顺序是否符合预期。
         """
         space = self._get_space_info() or {}
-        try:
-            free_pct = float(space.get("free_percent"))
-        except (TypeError, ValueError):
-            free_pct = None
-        units = self._collect_delete_units(log_skipped=False)
+        free_pct = self._space_free_percent(space)
+        opts = self._snapshot_run_options()
+        downloaders = opts["clean_downloader"]
+        units = self._collect_delete_units(log_skipped=False, downloaders=downloaders,
+                                           delete_other_versions=opts["delete_other_versions"])
         items: List[dict] = []
+        total = 0
         if units:
             chain = self._get_chain()
-            torrent_index = self._build_torrent_index(self._get_cached_torrents(chain))
-            for unit in units[:max(1, limit)]:
-                records = unit.get("records") or []
-                others = self._find_other_version_records(records) if self._delete_other_versions else []
-                counted = set()
-                for dh, _safe_files in self._collect_record_torrent_hashes(
-                        records + others, torrent_index):
-                    for torrent_hash, _name, _cross, _dl in self._collect_torrents_to_delete(dh, torrent_index):
-                        counted.add(torrent_hash)
+            try:
+                torrent_index = self._build_torrent_index(self._get_cached_torrents(chain))
+            except DeletionPlanError as exc:
+                logger.warning(f"SC 试运行中止: {exc}")
+                units = []
+            for unit in units:
+                try:
+                    plan = self._deletion_plan(
+                        unit, torrent_index, downloaders,
+                        delete_other_versions=opts["delete_other_versions"],
+                    )
+                except (DeletionPlanError, OSError, RuntimeError) as exc:
+                    logger.info(f"SC 试运行跳过 {unit['display']}: {exc}")
+                    continue
+                total += 1
+                if total > max(1, limit):
+                    continue
                 items.append({
                     "title": unit.get("display") or "未知",
-                    "records": len(records),
-                    "others": len(others),
-                    "torrents": len(counted),
+                    "records": len(plan.records),
+                    "others": len(plan.other_versions),
+                    "torrents": len(plan.torrents),
                     "prio": bool(unit.get("prio")),
                     "time": str((unit.get("lib_time") if self._delete_by_record else unit.get("sort_time")) or ""),
                 })
@@ -2406,7 +2245,7 @@ class SpaceCleaner(_PluginBase):
             "sort_by": "整理记录最早入库时间" if self._delete_by_record else "播放缓存最早标记时间",
             "needs_cleanup": bool(free_pct is not None and free_pct < self._min_free_percent),
             "space_unknown": free_pct is None,
-            "total": len(units),
+            "total": total,
             "items": items,
         }
 
@@ -2430,383 +2269,301 @@ class SpaceCleaner(_PluginBase):
         except (TypeError, ValueError):
             return None
 
-    @staticmethod
-    def _record_value(record: Any, name: str, default: Any = None) -> Any:
-        """统一读取整理记录快照或 ORM 对象字段。"""
-        return record.get(name, default) if isinstance(record, dict) else getattr(record, name, default)
-
     def _record_in_clean_scope(self, record: Any, downloaders: list[str] | None = None) -> bool:
-        """有限下载器范围只允许归属明确且已选中的整理记录。"""
+        """将整理记录范围判定委托给清理计划 module。"""
         selected = self._clean_downloader if downloaders is None else downloaders
-        if not selected:
-            return True
-        owner = str(self._record_value(record, "downloader", "") or "").strip()
-        return bool(owner and owner in selected)
+        return CleaningPlanner.record_in_scope(record, selected)
 
-    def _record_path_key(self, record: Any, side: str = "src") -> tuple[str, str] | None:
-        """文件引用以存储与规范化路径共同标识，优先使用实际文件项。"""
-        fileitem = self._record_value(record, f"{side}_fileitem", {}) or {}
-        path = self._record_value(fileitem, "path") or self._record_value(record, side)
-        if not path:
-            return None
-        storage = (self._record_value(fileitem, "storage")
-                   or self._record_value(record, f"{side}_storage") or "local")
-        storage = str(storage)
-        normalized = (os.path.normcase(os.path.normpath(str(path))) if storage == "local"
-                      else posixpath.normpath(str(path)))
-        return storage, normalized
-
-    def _source_path_key(self, record: Any) -> tuple[str, str] | None:
-        """返回删除单元源文件的存储与路径标识。"""
-        return self._record_path_key(record, "src")
-
-    def _protected_source_paths(self, records: list[dict],
-                                downloaders: list[str] | None = None) -> set:
-        """范围外记录仍引用的待删文件必须保留，查询失败交由单元停止处理。
-
-        源和成品都在本单元删除范围内，同一文件可能作为其它记录的源或成品；
-        有限下载器范围下，两种引用都需检查。不同存储的同名路径不是同一文件。
-        """
-        selected = self._clean_downloader if downloaders is None else downloaders
-        if not selected:
-            return set()
-        deletion_keys = {key for record in records for side in ("src", "dest")
-                         if (key := self._record_path_key(record, side))}
-        if not deletion_keys:
-            return set()
-        from app.db import ScopedSession
-        from sqlalchemy import or_
-        sess = ScopedSession()
+    @staticmethod
+    def _storage_references(records) -> dict[str, str]:
+        """对含远端路径的单元冻结一次宿主账号映射，避免核对与删除解析到不同账号。"""
+        if not any(key[0] != "local" for row in records for side in ("src", "dest")
+                   if (key := CleaningPlanner.record_path_key(row, side))):
+            return {}
         try:
-            # 不限定成功状态：未选下载器的失败记录也可能仍引用现存共享文件。
-            references = sess.query(TransferHistory).filter(or_(
-                TransferHistory.downloader.notin_(selected),
-                TransferHistory.downloader.is_(None),
-                TransferHistory.downloader == "",
-            )).all()
-            protected = set()
-            for reference in references:
-                if self._record_in_clean_scope(reference, selected):
-                    continue
-                for side in ("src", "dest"):
-                    key = self._record_path_key(reference, side)
-                    if key in deletion_keys:
-                        protected.add(key)
-            return protected
-        finally:
-            sess.close()
+            return StorageHelper.get_storage_references().copy()
+        except Exception as exc:
+            raise DeletionPlanError("无法核对远端存储引用") from exc
+
+    def _file_reference_ids(self, records, storage_ids=None) -> dict:
+        """只索引候选文件，包括成功和失败的整理记录，不限下载器。"""
+        records = list(records)
+        file_ids = CleaningPlanner.index_file_references(records, [])
+        if not file_ids:
+            return {}
+        if storage_ids is None:
+            storage_ids = self._storage_references(records)
+        from app.db import ScopedSession
+        with closing(ScopedSession()) as sess:
+            # 路径可能只存在于文件项 JSON，且本地路径需规范化。只分批读取必要列。
+            references = sess.query(
+                TransferHistory.id, TransferHistory.src, TransferHistory.src_storage, TransferHistory.src_fileitem,
+                TransferHistory.dest, TransferHistory.dest_storage, TransferHistory.dest_fileitem,
+            ).yield_per(500)
+            return CleaningPlanner.index_file_references(records, references, storage_ids)
+
+    def _protected_source_paths(self, records: list[dict], references: dict | None = None) -> set:
+        """返回仍被删除单元外记录引用的路径；查询失败由调用方按安全原则阻止删除。"""
+        if references is None:
+            references = self._file_reference_ids(records)
+        return CleaningPlanner.protected_paths(records, references)
+
+    def _deletion_plan(self, unit: dict, index: dict, downloaders: list[str],
+                       references: dict | None = None,
+                       storage_ids: dict | None = None,
+                       delete_other_versions: bool | None = None) -> Any:
+        """为预览或实际执行构造同一份安全计划，不执行副作用。"""
+        allow_other_versions = (self._delete_other_versions if delete_other_versions is None
+                                else delete_other_versions)
+        records = unit.get("records") or []
+        other_versions = (self._find_other_version_records(records, downloaders=downloaders)
+                          if allow_other_versions else [])
+        all_records = [*records, *other_versions]
+        if references is None:
+            references = self._file_reference_ids(all_records, storage_ids)
+        return CleaningPlanner.plan_unit(
+            unit=unit,
+            other_versions=other_versions,
+            references=references,
+            index=index,
+            downloaders=downloaders,
+            configured_dirs=self._planner_configured_dirs(),
+        )
+
+    @staticmethod
+    def _record_snapshot(row, tmdbid: int) -> dict:
+        """在关闭会话前固定删除所需的字段，预览、主版本和其他版本使用相同的路径信息。"""
+        record = {
+            "id": row.id, "title": row.title or "未知", "type": row.type or "",
+            "seasons": row.seasons or "", "episodes": row.episodes or "",
+            "src": row.src or "", "dest": row.dest or "", "tmdbid": tmdbid,
+            "download_hash": row.download_hash or "", "downloader": row.downloader or "",
+            "src_storage": getattr(row, "src_storage", None) or "local",
+            "dest_storage": getattr(row, "dest_storage", None) or "local",
+            "src_fileitem": row.src_fileitem or {}, "dest_fileitem": row.dest_fileitem or {},
+            "mode": getattr(row, "mode", None) or "", "date": str(getattr(row, "date", None) or ""),
+            "task_id": getattr(row, "transfer_task_id", None),
+            "revision": getattr(row, "transfer_settlement_revision", None),
+        }
+        # 指纹保留原始整理事实。移动后旧源地址可能已被其他下载重新使用，
+        # 不参与路径反查、文件删除或父目录清理。
+        facts = (record, getattr(row, "origin", None), getattr(row, "registration", None))
+        record["identity"] = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+        if record["mode"] == "move":
+            record.update(src="", src_fileitem={})
+        return record
+
+    def _verify_candidate(self, unit: dict, opts: dict) -> None:
+        """重新判定观看、版本与归属。即便主键和路径相同，重新结算的记录也必须跳过。"""
+        expected = {r["id"]: r["identity"] for r in unit["records"]}
+        with self._tmdb_records([unit["tmdbid"]]) as rows:
+            records = [self._record_snapshot(row, unit["tmdbid"]) for row in rows]
+        if not self._sync_pb_from_data():
+            raise DeletionPlanError("无法读取最新观看记录")
+        with self._pb_lock:
+            playback = list(self._pb)
+        current, _ = CleaningPlanner.candidates(
+            records, playback, threshold=self._watched_threshold, downloaders=opts["clean_downloader"],
+            delete_other_versions=opts["delete_other_versions"], by_record=self._delete_by_record)
+        if not any({r["id"]: r["identity"] for r in candidate["records"] if not r["task_id"]} == expected
+                   and len(candidate["records"]) == len(expected) for candidate in current):
+            raise DeletionPlanError("观看依据、整理身份或版本已变化")
+
+    @staticmethod
+    def _local_files(record: dict) -> dict:
+        """记录两侧本地文件身份。只处理当前单元，避免对整库逐条访问磁盘。"""
+        files = {}
+        for side in ("src", "dest"):
+            raw = record.get(f"{side}_fileitem") or {}
+            storage = raw.get("storage") or record.get(f"{side}_storage") or "local"
+            value = raw.get("path") or record.get(side)
+            if not value or storage != "local":
+                continue
+            try:
+                info = Path(value).lstat()
+            except FileNotFoundError:
+                continue
+            files[side] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        return files
+
+    @classmethod
+    def _check_local_files(cls, record: dict, expected: dict) -> None:
+        # 允许上次已经删掉一侧的情况，拒绝同路径出现新文件。
+        if any(expected.get(side) != value for side, value in cls._local_files(record).items()):
+            raise DeletionPlanError("本地文件身份已变化")
+
+    def _resume_unit(self, unit: dict, index: dict) -> dict:
+        """只对已确认移除且完整快照中已不存在的任务恢复文件清理。"""
+        receipts = self.get_data("cleanup_receipts") or {}
+        records = []
+        for rec in unit["records"]:
+            receipt = receipts.get(str(rec["id"]))
+            if receipt and receipt["identity"] == rec["identity"]:
+                self._check_local_files(rec, receipt["files"])
+                if (CleaningPlanner.hash_key(rec["download_hash"]) in index["by_hash"] or
+                        self._collect_record_torrent_hashes([dict(rec, download_hash="")], index)):
+                    raise DeletionPlanError("中断后出现新的关联下载任务")
+                rec = dict(rec, download_hash="", resume_remote=receipt.get("remote", {}))
+            records.append(rec)
+        return dict(unit, records=records, hash=next((r["download_hash"] for r in records if r["download_hash"]), ""))
+
+    _REMOTE_FIELDS = ("drive_id", "fileid", "parent_fileid", "size", "modify_time", "modify_time_ns")
+
+    @classmethod
+    def _remote_fingerprint(cls, item) -> str | None:
+        """只保存身份摘要，不将远端文件项的 URL、提取码等写入凭据。"""
+        if item is None:
+            return None
+        fields = [item.type, item.path, *(getattr(item, name) for name in cls._REMOTE_FIELDS)]
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+    def _record_removed_tasks(self, records: list[dict], removed: set[str], local_files: dict,
+                              remote_files: dict, storage_ids: dict) -> None:
+        """记录确实完成的任务，指纹绑定本次整理，停止后也能安全续删。"""
+        updates = {}
+        for row in records:
+            if CleaningPlanner.hash_key(row["download_hash"]) not in removed:
+                continue
+            remote = {}
+            for side in ("src", "dest"):
+                key = (row["id"], side)
+                if key in remote_files:
+                    storage, _ = CleaningPlanner.record_path_key(row, side)
+                    remote[side] = [storage_ids.get(storage, storage), self._remote_fingerprint(remote_files[key])]
+            updates[str(row["id"])] = {"identity": row["identity"], "files": local_files[row["id"]], "remote": remote}
+        if updates:
+            receipts = self.get_data("cleanup_receipts") or {}
+            receipts.update(updates)
+            self.save_data("cleanup_receipts", receipts)
+
+    def _commit_records(self, ds, records: list[dict]) -> None:
+        """短事务核对并删除成功历史，保留宿主正在管理的失败任务映射。"""
+        if ds.get_bind().dialect.name == "sqlite":
+            # SQLite 忽略 FOR UPDATE，在读回核对前先取得写事务。此处还没有执行过查询。
+            ds.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        for rec in records:
+            row = ds.query(TransferHistory).filter(TransferHistory.id == rec["id"]).with_for_update().first()
+            if not row or not row.status or row.transfer_task_id or self._tmdbid_of(row) != rec["tmdbid"]:
+                raise DeletionPlanError("整理记录已被替换，保留当前记录")
+            current = self._record_snapshot(row, rec["tmdbid"])
+            if rec.get("identity") and rec["identity"] != current["identity"]:
+                raise DeletionPlanError("整理记录已重新结算，保留当前记录")
+            ds.delete(row)
+        ds.commit()
+
+    @staticmethod
+    @contextmanager
+    def _tmdb_records(tmdbids):
+        """仅查询整理成功的 TMDB 记录，在调用方完成读取后关闭会话。"""
+        from app.db import ScopedSession
+        with closing(ScopedSession()) as sess:
+            yield sess.query(TransferHistory).filter(
+                TransferHistory.media_source == "themoviedb",
+                TransferHistory.media_id.in_([str(t) for t in tmdbids]),
+                TransferHistory.status.is_(True),
+            ).all()
 
     def _collect_delete_units(self, log_skipped: bool = True,
-                              downloaders: list[str] | None = None) -> list[dict]:
-        """收集本轮满足删除条件的删除单元，按「优先标记 + 时间」排序后返回。
-
-        只读操作：不删除任何种子、文件或记录。真实清理与详情页试运行预览共用，
-        保证预览列出的资源与顺序就是真实清理会处理的资源与顺序。
-        """
+                              downloaders: list[str] | None = None,
+                              delete_other_versions: bool | None = None) -> list[dict]:
+        """由清理领域模型统一判定观看范围、版本歧义与删除单元顺序。"""
         from sqlalchemy import asc
-
         from app.db import ScopedSession
-        sess = ScopedSession()
-        try:
-            pb = self._get_playback_pb()
-            # 播放缓存一次遍历建好索引，避免后续每个删除单元都重新线性扫描整份缓存：
-            #   pb_tmdbids:       有播放缓存的 tmdbid（没有缓存的整理记录不可能满足"已看完"）
-            #   pb_by_key:        缓存键 -> 缓存条目，用于按 {tmdbid}:M / {tmdbid}:SxxExx 直接取
-            #   pb_season_times:  (tmdbid, 季) -> 该季各集标记时间，取最小值即最早标记时间
-            #   prio_tmdbids:     被标记优先删除的 tmdbid（字符串形式）
-            pb_tmdbids = set()
-            pb_by_key: Dict[str, dict] = {}
-            pb_season_times: Dict[tuple, List[str]] = {}
-            prio_tmdbids = set()
-            for p in pb:
-                key = p.get("k", "") or ""
-                km = re.match(r'^(\d+):', key)
-                if not km:
+
+        if delete_other_versions is None:
+            delete_other_versions = self._delete_other_versions
+        if downloaders is None:
+            downloaders = self._clean_downloader
+        playback = self._get_playback_pb()
+        if not playback:
+            return []
+        with closing(ScopedSession()) as sess:
+            records = []
+            query = sess.query(TransferHistory).filter(
+                TransferHistory.status.is_(True)
+            ).order_by(asc(TransferHistory.id)).yield_per(500)
+            for row in query:
+                tmdbid = self._tmdbid_of(row)
+                if not tmdbid:
                     continue
-                tid_str = km.group(1)
-                pb_tmdbids.add(int(tid_str))
-                pb_by_key.setdefault(key, p)
-                if p.get("prio"):
-                    prio_tmdbids.add(tid_str)
-                sm = re.match(r'^(\d+):S(\d+)E\d+$', key)
-                if sm:
-                    pb_season_times.setdefault((int(sm.group(1)), int(sm.group(2))), []).append(
-                        p.get("t", "9999"))
-
-            offset = 0
-            # 按 download_hash 分组：收集每组所有记录的(tmdbid, season, episodes)
-            hash_groups: Dict[str, List[TransferHistory]] = {}
-            no_hash_records = []
-            while True:
-                recs = sess.query(TransferHistory).filter(TransferHistory.status.is_(True)).order_by(asc(TransferHistory.id)).offset(offset).limit(25).all()
-                if not recs:
-                    break
-                for r in recs:
-                    if not self._record_in_clean_scope(r, downloaders):
-                        continue
-                    # 无播放缓存记录的资源直接跳过，节省后续处理
-                    tid = self._tmdbid_of(r)
-                    if not tid or tid not in pb_tmdbids:
-                        continue
-                    if r.download_hash:
-                        hash_groups.setdefault(r.download_hash, []).append(r)
-                    elif r.type == "电视剧":
-                        no_hash_records.append(r)
-                    elif tid:
-                        # 电影无 hash：直接检查 pb 中的 {tmdbid}:M
-                        no_hash_records.append(r)
-                offset += len(recs)
-
-            def _snap(r):
-                return {"id": r.id, "title": r.title or "未知", "type": r.type or "",
-                        "seasons": r.seasons or "", "episodes": r.episodes or "",
-                        "src": r.src or "", "dest": r.dest or "", "tmdbid": self._tmdbid_of(r),
-                        "download_hash": r.download_hash or "",
-                        "downloader": r.downloader or "",
-                        "src_storage": getattr(r, "src_storage", None) or "local",
-                        "dest_storage": getattr(r, "dest_storage", None) or "local",
-                        "src_fileitem": r.src_fileitem or {},
-                        "dest_fileitem": r.dest_fileitem or {}}
-
-            def _ep_max(rec):
-                mm = re.findall(r'\d+', rec.episodes or "0")
-                return max(int(e) for e in mm) if mm else 0
-
-            def _movie_watched_time(rec):
-                """电影：pb 中 {tmdbid}:M 已看完才返回其缓存时间，否则 None。"""
-                tid = self._tmdbid_of(rec)
-                if not tid:
-                    return None
-                p = pb_by_key.get(f"{tid}:M")
-                if not p:
-                    return None
-                if (p.get("p", 0) or 0) >= self._watched_threshold:
-                    return p.get("t", "9999")
-                return None
-
-            def _unit_earliest_mark_time(tmdbid, season=None):
-                """取该单元在播放缓存中最早的标记时间（排序用）。
-
-                电影取 {tmdbid}:M 的缓存时间；电视剧取该季各集缓存时间的最小值。
-                以"最早标记"作为删除/跳过顺序依据：越早标记的越先处理。
-                无匹配缓存时返回 "9999"（排到最后）。
-                """
-                if season is None:
-                    p = pb_by_key.get(f"{tmdbid}:M")
-                    return p.get("t", "9999") if p else "9999"
-                times = pb_season_times.get((tmdbid, season)) or []
-                return min(times) if times else "9999"
-
-            def _unit_earliest_lib_time(recs):
-                """取该单元在媒体整理记录中最早的入库时间（排序用）。
-
-                以整理记录 date 字段为准（date 为入库时间字符串，字典序即时间序），
-                date 缺失的记录视为 "9999"（排到最后）。
-                """
-                times = [str(r.date or "").strip() for r in recs if str(r.date or "").strip()]
-                return min(times) if times else "9999"
-
-            def _season_last_watched_time(recs):
-                """电视剧整季判断：以整理记录中该季出现的最后一集为准，
-                只有最后一集已看完才返回 (缓存时间, None)，否则返回 (None, 跳过原因)。
-                例：记录含 S01E01~S01E13，则需 S01E13 看完才删除整季。"""
-                tmdbid = self._tmdbid_of(recs[0])
-                title = recs[0].title or "未知"
-                season = None
-                max_ep = 0
-                for r in recs:
-                    s = self._norm_season(r.seasons or "")
-                    if s is not None:
-                        season = s
-                    eps = self._episode_set(r.episodes or "")
-                    if eps:
-                        max_ep = max(max_ep, max(eps))
-                if season is None or max_ep <= 0:
-                    return None, f"{title}: 无法解析季/集号，跳过"
-                se = f"S{season:02d}E{max_ep:02d}"
-                k = f"{tmdbid}:{se}"
-                p = pb_by_key.get(k)
-                if p:
-                    prog = p.get("p", 0) or 0
-                    if prog >= self._watched_threshold:
-                        return p.get("t", "9999"), None
-                    return None, f"{title} S{season:02d}: 最后一集 {se} 未看完（进度 {prog:.0f}% < {self._watched_threshold}%），整季跳过"
-                return None, f"{title} S{season:02d}: 最后一集 {se} 无播放记录，整季跳过"
-
-            # 删除单元：电视剧整季一起删除、电影单条删除
-            delete_units = []
-            skip_logs = []
-
-            def _add_tv_season_unit(recs):
-                """一个 (tmdbid, season) 的所有整理记录构成一个删除单元。"""
-                t, skip_reason = _season_last_watched_time(recs)
-                tmdbid = self._tmdbid_of(recs[0])
-                season = self._norm_season(recs[0].seasons or "")
-                # 排序键：该季在播放缓存中最早的标记时间（越早越先处理）
-                mark_time = _unit_earliest_mark_time(tmdbid, season)
-                if t is None:
-                    if skip_reason:
-                        skip_logs.append((mark_time, skip_reason))
-                    return
-                rep = max(recs, key=_ep_max)
-                tmdbid = self._tmdbid_of(rep)
-                season = self._norm_season(rep.seasons or "")
-                dh = ""
-                for rr in recs:
-                    if rr.download_hash:
-                        dh = rr.download_hash
-                        break
-                ep_count = len({e for r in recs for e in self._episode_set(r.episodes or "")})
-                display = f"{rep.title or ''} S{season:02d}".strip() if season is not None else (rep.title or "未知")
-                display = f"{display}（整季 {ep_count} 集）"
-                delete_units.append({
-                    "records": [_snap(r) for r in recs],
-                    "hash": dh,
-                    "tmdbid": tmdbid,
-                    "season": season,
-                    "is_tv": True,
-                    "display": display,
-                    "sort_time": mark_time,
-                    "lib_time": _unit_earliest_lib_time(recs),
-                    "prio": str(tmdbid) in prio_tmdbids,
-                })
-
-            def _add_movie_unit(recs):
-                t = _movie_watched_time(recs[0])
-                if t is None:
-                    return
-                rep = recs[0]
-                tmdbid = self._tmdbid_of(rep)
-                dh = ""
-                for rr in recs:
-                    if rr.download_hash:
-                        dh = rr.download_hash
-                        break
-                delete_units.append({
-                    "records": [_snap(r) for r in recs],
-                    "hash": dh,
-                    "tmdbid": tmdbid,
-                    "season": None,
-                    "is_tv": False,
-                    "display": rep.title or "未知",
-                    "sort_time": _unit_earliest_mark_time(tmdbid, None),
-                    "lib_time": _unit_earliest_lib_time(recs),
-                    "prio": str(tmdbid) in prio_tmdbids,
-                })
-
-            # 汇总所有记录（有/无 download_hash）后重新分组
-            all_records: List[TransferHistory] = []
-            for recs in hash_groups.values():
-                all_records.extend(recs)
-            all_records.extend(no_hash_records)
-
-            # 电视剧：按 tmdbid+season 归并（跨种子/跨版本），整季作为一个删除单元
-            tv_season_groups: Dict[str, List[TransferHistory]] = {}
-            # 电影：按 tmdbid 归并（跨种子/跨版本），同一部电影的所有版本只生成一个删除单元
-            movie_tmdb_groups: Dict[int, List[TransferHistory]] = {}
-            for r in all_records:
-                tid = self._tmdbid_of(r)
-                if not tid:
-                    continue
-                if (r.type or "") == "电视剧":
-                    season = self._norm_season(r.seasons or "")
-                    if season is None:
-                        continue  # 无法判定季，跳过
-                    key = f"{tid}:S{season:02d}"
-                    tv_season_groups.setdefault(key, []).append(r)
-                else:
-                    movie_tmdb_groups.setdefault(tid, []).append(r)
-
-            # 电视剧：同一 TMDB 存在多个季度时，升级为整剧删除单元。
-            # 规则：必须等待整理记录中最后一季的最后一集播放完成后，才删除所有季度；
-            # 若最后一季最后一集未看完，则跳过该剧所有季度，让其他已看资源优先删除。
-            tv_show_groups: Dict[int, List[TransferHistory]] = {}
-            for recs in tv_season_groups.values():
-                tid = self._tmdbid_of(recs[0]) if recs else None
-                if tid:
-                    tv_show_groups.setdefault(tid, []).extend(recs)
-
-            def _unit_earliest_show_mark_time(tmdbid, seasons):
-                """取整剧全部季在播放缓存中最早的标记时间（排序用）。
-
-                多季度电视剧作为一个整剧删除单元，排序键应为该剧所有季播放
-                缓存中最早的标记时间。不能查 {tmdbid}:M 电影键——电视剧不
-                存在该键，会导致整剧单元恒为 "9999" 而永远排在删除队列末尾，
-                单次删除数量受限时永远轮不到（即使整剧已看完也不会被删除）。
-                """
-                times = []
-                for ssn in seasons:
-                    times.extend(pb_season_times.get((tmdbid, ssn)) or [])
-                return min(times) if times else "9999"
-
-            def _add_tv_show_unit(recs):
-                seasons = sorted({self._norm_season(r.seasons or "") for r in recs if self._norm_season(r.seasons or "") is not None})
-                if len(seasons) <= 1:
-                    _add_tv_season_unit(recs)
-                    return
-
-                show_tmdbid = self._tmdbid_of(recs[0])
-                season_recs = {
-                    season: [r for r in recs if self._norm_season(r.seasons or "") == season]
-                    for season in seasons
-                }
-                watched = {}
-                for season in seasons:
-                    t, reason = _season_last_watched_time(season_recs[season])
-                    watched[season] = t
-                    if t is None and reason:
-                        skip_logs.append((_unit_earliest_mark_time(show_tmdbid, season), reason))
-
-                # 只有每一季的最后一集都已看完，才允许整剧合并删除；
-                # 否则按季生成单元，未看完的季保留，避免连带删除从未观看的旧季。
-                if any(t is None for t in watched.values()):
-                    for season in seasons:
-                        if watched[season] is not None:
-                            _add_tv_season_unit(season_recs[season])
-                    return
-
-                rep = max(recs, key=_ep_max)
-                dh = next((r.download_hash for r in recs if r.download_hash), "")
-                ep_count = len({e for r in recs for e in self._episode_set(r.episodes or "")})
-                delete_units.append({
-                    "records": [_snap(r) for r in recs],
-                    "hash": dh,
-                    "tmdbid": show_tmdbid,
-                    "season": None,
-                    "is_tv": True,
-                    "display": f"{rep.title or '未知'}（整剧 {len(seasons)} 季 {ep_count} 集）",
-                    "sort_time": _unit_earliest_show_mark_time(show_tmdbid, seasons),
-                    "lib_time": _unit_earliest_lib_time(recs),
-                    "prio": str(show_tmdbid) in prio_tmdbids,
-                })
-
-            for recs in tv_show_groups.values():
-                _add_tv_show_unit(recs)
-            for recs in movie_tmdb_groups.values():
-                _add_movie_unit(recs)
-
-            # 输出因未看完/无播放记录而跳过的电视剧季，按最早标记时间排序，每行 5 个
-            if skip_logs and log_skipped:
-                skip_logs.sort(key=lambda x: x[0])
-                reasons = [s for _, s in skip_logs]
-                logger.info(f"SC 以下 {len(reasons)} 个电视剧季不满足删除条件，已跳过（按最早标记时间排序）：")
-                for i in range(0, len(reasons), 5):
-                    logger.info("SC   - " + " ｜ ".join(reasons[i:i + 5]))
-
-            if not delete_units:
-                logger.info("SC 未发现满足删除条件的资源（已看完且在转移历史中）")
+                records.append(self._record_snapshot(row, tmdbid))
+            units, skipped = CleaningPlanner.candidates(
+                records, playback, threshold=self._watched_threshold,
+                downloaders=list(downloaders or []), delete_other_versions=delete_other_versions,
+                by_record=self._delete_by_record,
+            )
+            if skipped and log_skipped:
+                skipped.sort(key=lambda item: item[0])
+                logger.info(f"SC 以下 {len(skipped)} 个电视剧季不满足删除条件，已跳过：")
+                for start in range(0, len(skipped), 5):
+                    logger.info("SC   - " + " ｜ ".join(reason for _, reason in skipped[start:start + 5]))
+            if not units:
+                logger.info("SC 未发现满足条件的资源（已看完且在转移历史中）")
                 return []
+            logger.info(f"SC 共 {len(units)} 个删除单元满足条件，按优先标记与时间排序")
+            return units
 
-            # 排序：优先删除被标记的资源；按媒体整理记录删除开启时按整理记录最早入库时间（升序），否则按播放缓存最早标记时间（升序）
-            sort_key = "lib_time" if self._delete_by_record else "sort_time"
-            sort_label = "整理记录最早入库时间" if self._delete_by_record else "最早标记时间"
-            logger.info(f"SC 共 {len(delete_units)} 个删除单元满足条件，按优先标记与{sort_label}排序")
-            delete_units.sort(key=lambda u: (not u["prio"], u.get(sort_key) or "9999"))
-        finally:
-            sess.close()
-        return delete_units
+    @classmethod
+    def _verified_remote_fileitem(cls, expected: schemas.FileItem, storage_chain,
+                                  references: dict[str, str]) -> schemas.FileItem | None:
+        """查询和删除都绑定同一实例。只有严格查询明确返回空值时才按已不存在处理。"""
+        storage = references.get(expected.storage, expected.storage)
+        if not storage or storage == "local" or not expected.path:
+            raise DeletionPlanError("无法确认远端存储身份或路径")
+        current = storage_chain.get_file_item_strict(storage, Path(expected.path))
+        if current is None:
+            return None
+        if (not current.storage or references.get(current.storage, current.storage) != storage
+                or current.path != expected.path):
+            raise DeletionPlanError("远端存储实例或文件路径已变化")
+        if current.type not in ("file", "dir") or (expected.type and current.type != expected.type):
+            raise DeletionPlanError("远端文件类型无法确认或已变化")
+        for field in cls._REMOTE_FIELDS:
+            value = getattr(expected, field)
+            if value not in (None, "") and value != getattr(current, field):
+                raise DeletionPlanError(f"远端文件身份字段 {field} 缺失或已变化")
+        # 目录探测和精确删除也必须使用稳定 ID，不把旧别名重新交给宿主解析。
+        current = current.model_copy(update={"storage": storage})
+        if current.type == "dir" and (expected.type != "dir" or storage_chain.is_bluray_folder(current) is not True):
+            raise DeletionPlanError("无法确认远端目录属于单个蓝光资源")
+        return current
 
-    def _delete_record_file(self, record: dict, side: str, storage_chain) -> Path | None:
+    def _preflight_remote_files(self, records: list[dict], storage_chain, *,
+                                references: dict[str, str] | None = None,
+                                previous: dict | None = None) -> tuple[dict, dict]:
+        """先查完整单元，删种后再与首次实际看到的文件核对，避免误删后来出现的同名文件。"""
+        checked = {}
+        for record in records:
+            for side in ("src", "dest"):
+                raw = record.get(f"{side}_fileitem") or {}
+                column = record.get(f"{side}_storage")
+                storage = raw.get("storage") or column or "local"
+                path = raw.get("path") or record.get(side)
+                if not path or (storage == "local" and column in (None, "", "local")):
+                    continue
+                if references is None:
+                    references = self._storage_references(records)
+                if column and references.get(column, column) != references.get(storage, storage):
+                    raise DeletionPlanError("整理记录和文件项的存储实例不一致")
+                if record.get(side) and record[side] != path:
+                    raise DeletionPlanError("整理记录和文件项的远端路径不一致")
+                key = (record["id"], side)
+                expected = schemas.FileItem(**{**raw, "storage": storage, "path": path})
+                if previous is not None and previous[key] is not None:
+                    expected = previous[key]
+                current = self._verified_remote_fileitem(expected, storage_chain, references)
+                if "resume_remote" in record:
+                    saved = record["resume_remote"].get(side)
+                    if (not saved or saved[0] != references.get(storage, storage)
+                            or (current is not None and saved[1] != self._remote_fingerprint(current))):
+                        raise DeletionPlanError("中断后远端账号或文件身份已变化，保留整个单元")
+                if previous is not None and previous[key] is None and current is not None:
+                    raise DeletionPlanError("删种期间远端同路径出现新文件")
+                checked[key] = current
+        return references or {}, checked
+
+    def _delete_record_file(self, record: dict, side: str, storage_chain,
+                            remote_files: dict | None = None) -> Path | None:
         """精确删除记录中的单个文件；确认已不存在也算成功，失败保留重试记录。
 
         本地目录清理由插件的元数据白名单单独处理，不调用宿主向上删目录的入口。
@@ -2830,13 +2587,14 @@ class SpaceCleaner(_PluginBase):
             if not self._safe_delete_path(path):
                 raise OSError(f"文件删除未成功: {path}")
             return path
-        item = schemas.FileItem(**{**raw, "storage": storage, "path": value})
-        current = storage_chain.get_file_item_strict(storage, path)
+        if remote_files is None:
+            expected = schemas.FileItem(**{**raw, "storage": storage, "path": value})
+            current = self._verified_remote_fileitem(expected, storage_chain, StorageHelper.get_storage_references())
+        else:
+            current = remote_files[record["id"], side]
         if current is None:
             return None
-        if (current.type == "dir" or item.type == "dir") and not storage_chain.is_bluray_folder(current):
-            raise OSError(f"无法确认远端目录属于单个蓝光资源，保留: [{storage}] {value}")
-        if storage_chain.delete_file(item) is not True:
+        if storage_chain.delete_file(current) is not True:
             raise OSError(f"远端文件删除未成功: [{storage}] {value}")
         return None
 
@@ -2844,7 +2602,7 @@ class SpaceCleaner(_PluginBase):
         """删除一个删除单元（合集的所有集一起删除）。
 
         使用预先快照的记录字典，避免跨 Session 访问 ORM 懒加载属性。
-        torrent_index 为调用方预建的种子索引（见 _build_torrent_index），一轮清理复用同一份。
+        试运行复用预建种子索引，真实清理每个单元都要重新扫描。
         options 为 _clean_resources 开始时快照的配置；不传时现取，兼容单独调用。
         """
         opts = options or self._snapshot_run_options()
@@ -2855,123 +2613,113 @@ class SpaceCleaner(_PluginBase):
         records = unit["records"]
         display_name = unit["display"]
         downloaders = opts.get("clean_downloader", self._clean_downloader)
-        if any(not self._record_in_clean_scope(record, downloaders) for record in records):
-            logger.info(f"SC 跳过扫描下载器范围外的单元: {display_name}")
-            return False
         download_hash = unit["hash"]
         tmdbid = unit["tmdbid"]
         season = unit.get("season")
         is_tv = unit.get("is_tv", False)
-        # 其他版本：同一集/同一部电影的不同发布版本（分辨率、字幕组、编码等）
-        other_versions = (self._find_other_version_records(records, downloaders=downloaders)
-                          if opts["delete_other_versions"] else [])
-        all_recs = records + other_versions
         try:
-            if self._protected_source_paths(all_recs, downloaders):
-                logger.info(f"SC 范围外记录仍引用该单元文件，保留: {display_name}")
-                return False
-        except Exception as exc:  # noqa: BLE001 - 无法确认引用时必须保留用户文件
-            logger.error(f"SC 无法确认共享文件引用，保留 {display_name}: {exc}")
-            return False
-        if torrent_index is None:
-            torrent_index = self._build_torrent_index(self._get_cached_torrents(chain))
-        if opts["dry_run"]:
-            # 统计将删除的种子（主种子 + 辅种）。部分不同版本整理记录没有
-            # download_hash，需要通过源文件路径反查下载器任务及其辅种。
-            main_hashes = self._collect_record_torrent_hashes(all_recs, torrent_index, downloaders=downloaders)
-            counted_hashes = set()
-            main_cnt = cross_cnt = 0
-            for dh, _safe_files in main_hashes:
-                tl = self._collect_torrents_to_delete(dh, torrent_index)
-                for torrent_hash, _, is_cross, _dl in tl:
-                    if torrent_hash in counted_hashes:
-                        continue
-                    counted_hashes.add(torrent_hash)
-                    if is_cross:
-                        cross_cnt += 1
-                    else:
-                        main_cnt += 1
-            unit_type = "电视剧整季" if is_tv else "电影"
-            logger.info(
-                f"【试运行】将删除 [{unit_type}] {display_name}："
-                f"整理记录 {len(records)} 条"
-                + (f"，不同版本 {len(other_versions)} 条" if other_versions else "")
-                + f"，种子 {main_cnt} 个"
-                + (f"（含辅种 {cross_cnt} 个）" if cross_cnt else "")
+            if opts.get("refresh_torrent_index"):
+                # 预览可能早于实际删除；重新读取完整下载器状态，拒绝使用过期授权。
+                local_files = {rec["id"]: self._local_files(rec) for rec in records}
+                torrent_index = self._fresh_torrent_index(chain, downloaders)
+                self._verify_candidate(unit, opts)
+                unit = self._resume_unit(unit, torrent_index)
+                for rec in records:
+                    self._check_local_files(rec, local_files[rec["id"]])
+            elif torrent_index is None:
+                torrent_index = self._build_torrent_index(self._get_cached_torrents(chain))
+            storage_ids = self._storage_references(records) if not opts["dry_run"] else None
+            plan = self._deletion_plan(
+                unit, torrent_index, downloaders,
+                storage_ids=storage_ids,
+                delete_other_versions=opts["delete_other_versions"],
             )
+            other_versions = list(plan.other_versions)
+            all_recs = plan.all_records
+            planned = list(plan.torrents)
+            if opts.get("refresh_torrent_index") and other_versions:
+                raise DeletionPlanError("计划生成后新增了版本，留到下轮重新判断")
+            if not opts["dry_run"]:
+                storage_chain = StorageChain()
+                storage_ids, remote_files = self._preflight_remote_files(all_recs, storage_chain, references=storage_ids)
+        except Exception as exc:  # noqa: BLE001 - 无法确认引用时必须保留用户文件
+            logger.warning(f"SC 删除计划复核失败，保留 {display_name}: {exc}")
+            return False
+        unit_type = "电视剧整季" if is_tv else "电影"
+        summary = f"[{unit_type}] {display_name}：整理记录 {len(records)} 条"
+        if other_versions:
+            summary += f"，不同版本 {len(other_versions)} 条"
+        if opts["dry_run"]:
+            cross_cnt = sum(1 for task in planned if task[2])
+            cross_info = f"（含辅种 {cross_cnt} 个）" if cross_cnt else ""
+            logger.info(f"【试运行】将删除 {summary}，种子 {len(planned) - cross_cnt} 个{cross_info}")
             # 试运行只是预演，不写入删除记录（删除记录只保留真实删除与失败结果）
             return True
+
+        def check_stop():
+            if stop_event.is_set():
+                raise RuntimeError("收到停止信号，保留整理与播放记录")
+
         deletion_committed = False
         try:
-            unit_type = "电视剧整季" if is_tv else "电影"
-            logger.info(f"SC 开始删除 [{unit_type}] {display_name}："
-                        f"整理记录 {len(records)} 条"
-                        + (f"，不同版本 {len(other_versions)} 条" if other_versions else ""))
+            logger.info(f"SC 开始删除 {summary}")
             # 1) 先移除种子任务；源文件随后精确删除，不交给下载器异步删除。
             torrents_deleted = 0
             failures: list[str] = []
-            main_hashes = self._collect_record_torrent_hashes(all_recs, torrent_index, downloaders=downloaders)
-            if not main_hashes and download_hash:
-                main_hashes = [(download_hash, False)]
-            # 按记录归属定向删除，同时受本轮选定下载器范围限制。
-            rec_owners = {rec.get("download_hash", ""): rec.get("downloader", "")
-                          for rec in all_recs if rec.get("download_hash")}
-            for dh, _safe_files in main_hashes:
-                if stop_event.is_set():
-                    raise RuntimeError("收到停止信号，保留整理与播放记录")
+            if planned:
+                check_stop()
+                removed = set()
                 torrents_deleted += self._delete_downloader_torrents(
-                    chain, dh, display_name, torrent_index, rec_owners.get(dh, ""),
-                    delete_file=False, failures=failures,
+                    chain, download_hash, display_name, torrent_index, planned=planned,
+                    delete_file=False, failures=failures, removed=removed,
                     downloaders=downloaders, stop_event=stop_event,
                 )
+                if opts.get("refresh_torrent_index"):
+                    self._record_removed_tasks(records, removed, local_files, remote_files, storage_ids)
                 # 源文件由下一阶段精确删除；禁用下载器异步删文件，避免失败/停止后仍在删除。
                 if failures:
                     raise OSError("种子删除未完成: " + "；".join(failures))
-            if stop_event.is_set():
-                raise RuntimeError("收到停止信号，保留整理与播放记录")
-            if not main_hashes:
+            check_stop()
+            if planned and opts.get("refresh_torrent_index"):
+                self._verify_candidate(unit, opts)
+                for rec in records:
+                    self._check_local_files(rec, local_files[rec["id"]])
+                if self._protected_source_paths(all_recs, self._file_reference_ids(all_recs, storage_ids)):
+                    raise DeletionPlanError("删种期间出现新的文件引用")
+            if not planned:
                 logger.info(f"SC [{display_name}] 无关联种子（可能为无 hash 记录），跳过删种")
             # 2) 精确删除源文件与媒体库文件；任一步失败均保留数据库和播放依据。
-            storage_chain = StorageChain()
-            cleanup_dirs: set = set()  # 收集所有被处理文件所在的父目录路径
+            if planned and remote_files:
+                _, remote_files = self._preflight_remote_files(
+                    all_recs, storage_chain, references=storage_ids, previous=remote_files,
+                )
             download_dirs: set = set()  # 下载侧目录：只清理残留空目录
             library_dirs: set = set()  # 媒体库侧目录：交给 _delete_media_dir 并向上清理剧名根目录
             for rec in all_recs:
                 for side, parents in (("src", download_dirs), ("dest", library_dirs)):
-                    if stop_event.is_set():
-                        raise RuntimeError("收到停止信号，保留整理与播放记录")
-                    deleted_path = self._delete_record_file(rec, side, storage_chain)
+                    check_stop()
+                    deleted_path = self._delete_record_file(rec, side, storage_chain, remote_files)
                     if deleted_path is not None:
-                        cleanup_dirs.add(deleted_path.parent)
                         parents.add(deleted_path.parent)
-            if stop_event.is_set():
-                raise RuntimeError("收到停止信号，保留整理与播放记录")
+            check_stop()
             # 媒体库目录先交给 _delete_media_dir：它会删除季目录并向上清理剧名根目录。
             # 若先跑 _cleanup_download_dir，季目录会被直接删掉，_delete_media_dir 因目录
             # 不存在提前返回，上级剧名目录（tvshow.nfo/poster）就永远残留。
             for d in library_dirs:
-                if stop_event.is_set():
-                    raise RuntimeError("收到停止信号，保留整理与播放记录")
+                check_stop()
                 self._delete_media_dir(d, max_levels=3)
             # 下载侧目录只做残留空目录清理，避免抢删媒体库目录
             for d in download_dirs:
-                if stop_event.is_set():
-                    raise RuntimeError("收到停止信号，保留整理与播放记录")
+                check_stop()
                 if d in library_dirs:
                     continue
-                self._cleanup_download_dir(d)
-            leftover_dirs = self._find_residual_dirs(cleanup_dirs)
-            if stop_event.is_set():
-                raise RuntimeError("收到停止信号，保留整理与播放记录")
+                self._cleanup_download_dir(d, protect_subtitles=True)
+            leftover_dirs = self._find_residual_dirs(download_dirs | library_dirs)
+            check_stop()
             # 用独立 session 删除所有相关转移记录
             from app.db import ScopedSession
-            ds = ScopedSession()
-            try:
-                for rec in all_recs:
-                    r = ds.query(TransferHistory).filter(TransferHistory.id == rec["id"]).first()
-                    if r:
-                        ds.delete(r)
-                ds.commit()
+            with closing(ScopedSession()) as ds:
+                self._commit_records(ds, all_recs)
                 deletion_committed = True
                 remaining_records = ds.query(TransferHistory).filter(
                     TransferHistory.media_source == "themoviedb",
@@ -2980,21 +2728,18 @@ class SpaceCleaner(_PluginBase):
                     TransferHistory.type == ("电视剧" if is_tv else "电影"),
                 ).all()
                 has_remaining = any(
-                    not is_tv or season is None or self._norm_season(r.seasons or "") == season
-                    for r in remaining_records
+                    not is_tv or season is None or CleaningPlanner.season(r.seasons or "") == season
+                    for r in remaining_records if not CleaningPlanner.is_subtitle(r)
                 )
-            finally:
-                ds.close()
+            if opts.get("refresh_torrent_index") and any(r["download_hash"] for r in records):
+                receipts = self.get_data("cleanup_receipts") or {}
+                for rec in records:
+                    receipts.pop(str(rec["id"]), None)
+                self.save_data("cleanup_receipts", receipts)
             # 未选择下载器里的版本仍需观看依据，不能因只删除一个版本而清空进度。
             if not has_remaining:
-                if is_tv and season is not None:
-                    self._delete_pb_by_tmdbid(tmdbid, season)
-                else:
-                    self._delete_pb_by_tmdbid(tmdbid)
-            logger.info(f"SC 删除完成 [{unit_type}] {display_name}："
-                        f"整理记录 {len(records)} 条"
-                        + (f"，不同版本 {len(other_versions)} 条" if other_versions else "")
-                        + f"，种子 {torrents_deleted} 个")
+                self._delete_pb_by_tmdbid(tmdbid, season, is_tv=is_tv)
+            logger.info(f"SC 删除完成 {summary}，种子 {torrents_deleted} 个")
             extra = f"，含不同版本 {len(other_versions)} 条" if other_versions else ""
             self._add_delete_history(
                 display_name,
@@ -3021,31 +2766,6 @@ class SpaceCleaner(_PluginBase):
             self._add_delete_history(display_name, f"删除失败: {str(e)}")
             return False
 
-    @staticmethod
-    def _norm_season(seasons: str) -> Optional[int]:
-        """规范化季号：'S01' / '1' -> 1；无效返回 None。"""
-        s = (seasons or "").strip().upper().replace("S", "")
-        return int(s) if s.isdigit() else None
-
-    @staticmethod
-    def _episode_set(episodes: str) -> set:
-        """解析集号字符串为集号集合，支持 E01、E01-E12、E01,E03、01~12 等格式。"""
-        e_str = (episodes or "").strip().upper().replace("E", "")
-        if not e_str:
-            return set()
-        result = set()
-        for part in re.split(r'[,\s]+', e_str):
-            if not part:
-                continue
-            m = re.match(r'^(\d+)\s*[-~]\s*(\d+)$', part)
-            if m:
-                a, b = int(m.group(1)), int(m.group(2))
-                if a <= b:
-                    result.update(range(a, b + 1))
-            elif part.isdigit():
-                result.add(int(part))
-        return result
-
     def _find_other_version_records(self, unit_records: list[dict],
                                     downloaders: list[str] | None = None) -> list[dict]:
         """检索整理记录，找出同一集/同一部电影的其他发布版本。
@@ -3056,6 +2776,8 @@ class SpaceCleaner(_PluginBase):
         排除本删除单元已包含的记录（按记录 id 去重）。返回记录快照字典列表。
         """
         unit_ids = {r["id"] for r in unit_records}
+        # 字幕只在候选收集时跟随已选视频，不能反向扩大版本回查的季集范围。
+        unit_records = [r for r in unit_records if not CleaningPlanner.is_subtitle(r)]
         # 从本单元记录中提取待匹配的 (tmdbid, 类型, 季, 集集合)
         tmdbids = {r.get("tmdbid") for r in unit_records if r.get("tmdbid")}
         if not tmdbids:
@@ -3068,81 +2790,52 @@ class SpaceCleaner(_PluginBase):
             if not tid:
                 continue
             if r.get("type") == "电视剧":
-                season = self._norm_season(r.get("seasons", ""))
+                season = CleaningPlanner.season(r.get("seasons", ""))
                 if season is None:
                     continue
-                eps = self._episode_set(r.get("episodes", ""))
+                eps = CleaningPlanner.episodes(r.get("episodes", ""))
                 tv_seasons.setdefault((tid, season), set()).update(eps)
             else:
                 movie_tmdbids.add(tid)
 
         found: Dict[int, dict] = {}
         try:
-            from app.db import ScopedSession
-            sess = ScopedSession()
-            try:
-                recs = sess.query(TransferHistory).filter(
-                    # v3 媒体身份为 media_source + media_id 成对字段，不再有 tmdbid 列
-                    TransferHistory.media_source == "themoviedb",
-                    TransferHistory.media_id.in_([str(t) for t in tmdbids]),
-                    TransferHistory.status.is_(True)
-                ).all()
+            with self._tmdb_records(tmdbids) as recs:
                 for r in recs:
-                    if not self._record_in_clean_scope(r, downloaders):
-                        continue
-                    if r.id in unit_ids or r.id in found:
+                    if not self._record_in_clean_scope(r, downloaders) or r.id in unit_ids or r.id in found:
                         continue
                     tid = self._tmdbid_of(r)
                     if not tid:
                         continue
-                    if (r.type or "") == "电视剧":
-                        season = self._norm_season(r.seasons or "")
-                        if season is None or (tid, season) not in tv_seasons:
+                    if r.type == "电视剧":
+                        season = CleaningPlanner.season(r.seasons or "")
+                        target_eps = tv_seasons.get((tid, season))
+                        # 集号有交集才视为同一集的其他版本。
+                        if not target_eps or not (CleaningPlanner.episodes(r.episodes or "") & target_eps):
                             continue
-                        target_eps = tv_seasons[(tid, season)]
-                        rec_eps = self._episode_set(r.episodes or "")
-                        # 集号有交集才视为同一集的其他版本
-                        if not rec_eps or not (rec_eps & target_eps):
-                            continue
-                    else:
-                        if tid not in movie_tmdbids:
-                            continue
-                    found[r.id] = {
-                        "id": r.id, "title": r.title or "未知", "type": r.type or "",
-                        "seasons": r.seasons or "", "episodes": r.episodes or "",
-                        "src": r.src or "", "dest": r.dest or "", "tmdbid": tid,
-                        "download_hash": r.download_hash or "",
-                        "downloader": r.downloader or "",
-                        "src_storage": getattr(r, "src_storage", None) or "local",
-                        "dest_storage": getattr(r, "dest_storage", None) or "local",
-                        "src_fileitem": r.src_fileitem or {},
-                        "dest_fileitem": r.dest_fileitem or {},
-                    }
-            finally:
-                sess.close()
+                    elif tid not in movie_tmdbids:
+                        continue
+                    snapshot = self._record_snapshot(r, tid)
+                    if not CleaningPlanner.is_subtitle(snapshot):
+                        found[r.id] = snapshot
         except Exception as e:
             logger.error(f"检索其他版本失败: {str(e)}")
             return []
         return list(found.values())
 
-    def _delete_pb_by_tmdbid(self, tmdbid: Optional[int], season: Optional[int] = None):
-        """从 pb 缓存中删除指定 tmdbid 的条目。
-
-        指定 season 时只删除该季（键形如 {tmdbid}:S01E..），
-        避免删除某一季时误删同剧其他季的播放记录；未指定时删除该 tmdbid 全部条目。
-        """
+    def _delete_pb_by_tmdbid(self, tmdbid: Optional[int], season: Optional[int] = None, *, is_tv: bool):
+        """电影与剧集的 TMDB 编号可重复，只清除本类型、指定季的播放记录。"""
         if not tmdbid:
             return
-        if season is not None:
-            season_prefix = f"{tmdbid}:S{season:02d}E"
-            def _match(k):
-                return k.startswith(season_prefix)
-            scope = f"tmdbid={tmdbid} S{season:02d}"
+        if is_tv:
+            scope = PlaybackKey.tv_season_prefix(tmdbid, season)
         else:
-            prefix = f"{tmdbid}:"
-            def _match(k):
-                return k.startswith(prefix)
-            scope = f"tmdbid={tmdbid}"
+            scope = PlaybackKey.movie(tmdbid).serialize()
+
+        def _match(key):
+            parsed = PlaybackKey.parse(key)
+            return bool(parsed and parsed.belongs_to(tmdbid, is_tv=is_tv, season=season))
+
         with self._pb_lock:
             before = len(self._pb)
             self._pb = [r for r in self._pb if not _match(r.get("k", ""))]
@@ -3161,77 +2854,37 @@ class SpaceCleaner(_PluginBase):
         仅当整个 tmdbid（或该季）在转移历史中已完全不存在时（资源被彻底删除、
         整理记录被清理但播放缓存残留），才将其判为失效并删除。返回删除条数。
         """
-        pb = list(self._pb)
-        if not pb:
-            return 0
-        # 收集 pb 中出现的所有 tmdbid，一次性查出相关整理记录
-        tmdbids = set()
-        for r in pb:
-            m = re.match(r'(\d+):', r.get("k", "") or "")
-            if m:
-                tmdbids.add(int(m.group(1)))
+        parsed = [(row, PlaybackKey.parse(row.get("k"))) for row in list(self._pb)]
+        tmdbids = {key.tmdb_id for _, key in parsed if key}
         if not tmdbids:
             return 0
-        # 构建整理记录覆盖的范围：
-        #   covered_movie_tmdbids: 存在电影/其他类型记录的 tmdbid 集合
-        #   covered_tv_seasons: 存在电视剧记录的 (tmdbid, season) 集合
-        #   covered_tv_tmdbids: 存在电视剧记录但季号无法解析的 tmdbid（整部保留）
-        covered_movie_tmdbids = set()
-        covered_tv_seasons = set()
-        covered_tv_tmdbids = set()
+        movies = set()
+        tv_seasons: dict[int, set[int]] = {}
         try:
-            from app.db import ScopedSession
-            sess = ScopedSession()
-            try:
-                recs = sess.query(TransferHistory).filter(
-                    # v3 媒体身份为 media_source + media_id 成对字段，不再有 tmdbid 列
-                    TransferHistory.media_source == "themoviedb",
-                    TransferHistory.media_id.in_([str(t) for t in tmdbids]),
-                    TransferHistory.status.is_(True)
-                ).all()
-                for r in recs:
-                    tid = self._tmdbid_of(r)
+            with self._tmdb_records(tmdbids) as recs:
+                for row in recs:
+                    tid = self._tmdbid_of(row)
                     if not tid:
                         continue
-                    if (r.type or "") == "电视剧":
-                        covered_tv_tmdbids.add(tid)
-                        season = self._norm_season(r.seasons or "")
-                        if season is not None:
-                            covered_tv_seasons.add((tid, season))
-                    else:
-                        covered_movie_tmdbids.add(tid)
-            finally:
-                sess.close()
+                    if row.type != "电视剧":
+                        movies.add(tid)
+                        continue
+                    seasons = tv_seasons.setdefault(tid, set())
+                    season = CleaningPlanner.season(row.seasons or "")
+                    if season is not None:
+                        seasons.add(season)
         except Exception as e:
             logger.error(f"SC 清理失效播放缓存时查询整理记录失败: {str(e)}")
             return 0
 
-        # 存在可解析季号记录的剧集集合，避免在 _is_orphan 中对每个缓存键线性扫描季集合
-        covered_tv_season_tmdbids = {t for (t, _s) in covered_tv_seasons}
+        def is_orphan(key: PlaybackKey) -> bool:
+            if key.kind == PlaybackKind.MOVIE:
+                return key.tmdb_id not in movies
+            # 缺少剧集记录时清除。剧集存在但没有任何可解析季号时保守保留。
+            seasons = tv_seasons.get(key.tmdb_id)
+            return seasons is None or (bool(seasons) and key.season not in seasons)
 
-        def _is_orphan(k: str) -> bool:
-            # 电影键 {tmdbid}:M
-            m_movie = re.match(r'^(\d+):M$', k)
-            if m_movie:
-                return int(m_movie.group(1)) not in covered_movie_tmdbids
-            # 电视剧键 {tmdbid}:S{季}E{集}
-            m_tv = re.match(r'^(\d+):S(\d+)E\d+$', k)
-            if m_tv:
-                tid = int(m_tv.group(1))
-                season = int(m_tv.group(2))
-                # 该剧在整理记录中完全不存在 -> 失效
-                if tid not in covered_tv_tmdbids:
-                    return True
-                # 该剧存在，但无任何可解析季号的记录 -> 无法按季判定，保守保留
-                if tid not in covered_tv_season_tmdbids:
-                    return False
-                # 该季在整理记录中不存在 -> 失效
-                return (tid, season) not in covered_tv_seasons
-            # 未知键格式：保守保留，不删
-            return False
-
-        # 找出无对应整理记录的失效键
-        orphans = [r for r in pb if _is_orphan(r.get("k", "") or "")]
+        orphans = [row for row, key in parsed if key and is_orphan(key)]
         if not orphans:
             return 0
         orphan_keys = {r.get("k") for r in orphans}
@@ -3251,195 +2904,33 @@ class SpaceCleaner(_PluginBase):
 
     # ==================== 种子索引 ====================
 
-    def _torrent_paths(self, torrent: Any) -> List[str]:
-        """收集一个下载器任务对应的磁盘路径（内容路径、任务路径、保存目录+名称）。"""
-        paths = []
-        for attr in ("content_path", "path"):
-            value = getattr(torrent, attr, None)
-            if value:
-                paths.append(str(value))
-        save_path = getattr(torrent, "save_path", None)
-        name = self._torrent_name(torrent)
-        if save_path and name:
-            paths.append(str(Path(str(save_path)) / name))
-        return paths
-
     def _build_torrent_index(self, torrents: List[Any]) -> Dict[str, dict]:
-        """把种子列表预处理为索引，避免删除阶段反复做 O(整理记录 × 种子) 线性扫描。
-
-        - by_hash:    hash -> 种子对象
-        - by_content: (体积, 名称) -> [hash, ...]，用于常数级查找辅种
-        - by_path:    磁盘路径 -> hash，用于无 download_hash 的整理记录按源文件反查任务
-        - by_content_path: 内容路径 -> [hash, ...]，同一目录内容可被多个不同名称的
-          种子任务共享（不同站点辅种常保留各自原始命名），按路径聚合避免漏删
-        - by_save_path:    保存目录 -> [hash, ...]，单文件种子 content_path 是文件，
-          无法直接匹配目录时用保存目录兜底聚合
-        """
-        index: Dict[str, dict] = {
-            "by_hash": {}, "by_content": {}, "by_path": {},
-            "by_content_path": {}, "by_save_path": {},
-        }
-        for torrent in torrents or []:
-            torrent_hash = getattr(torrent, "hash", None)
-            if not torrent_hash:
-                continue
-            index["by_hash"][torrent_hash] = torrent
-            size = self._torrent_size(torrent)
-            name = self._torrent_name(torrent)
-            if size and name:
-                index["by_content"].setdefault((size, name), []).append(torrent_hash)
-            for path in self._torrent_paths(torrent):
-                # 同一路径可能对应多个辅种，保留首个即可：辅种会在 by_content 中一并取出。
-                # 键统一做 Path 规范化：qb 的 save_path 常带尾斜杠，反查方用 Path 逐级
-                # 向上生成的键不带，两者不一致会导致反查 miss。
-                index["by_path"].setdefault(str(Path(path)), torrent_hash)
-            for attr, bucket in (("content_path", "by_content_path"),
-                                 ("save_path", "by_save_path")):
-                value = str(getattr(torrent, attr, None) or "").strip()
-                if value:
-                    index[bucket].setdefault(str(Path(value)), []).append(torrent_hash)
-        return index
+        """构建带下载器归属及冲突状态的统一种子索引。"""
+        return CleaningPlanner.build_torrent_index(torrents)
 
     def _drop_torrents_from_index(self, index: Optional[dict], hashes: set) -> None:
-        """种子删除后同步剔除索引与列表缓存，无需清空缓存重新全量拉取。"""
-        if not hashes:
-            return
-        if index:
-            for h in hashes:
-                index["by_hash"].pop(h, None)
-            for bucket in ("by_content", "by_content_path", "by_save_path"):
-                for key, hs in list((index.get(bucket) or {}).items()):
-                    kept = [h for h in hs if h not in hashes]
-                    if kept:
-                        index[bucket][key] = kept
-                    else:
-                        index[bucket].pop(key, None)
-            for key, h in list(index["by_path"].items()):
-                if h in hashes:
-                    index["by_path"].pop(key, None)
+        """从当前索引与缓存移除已处理任务。"""
+        hashes = {CleaningPlanner.hash_key(h) for h in hashes}
+        CleaningPlanner.drop_torrents_from_index(index, hashes)
         if self._all_torrents_cache:
-            self._all_torrents_cache = [t for t in self._all_torrents_cache
-                                        if getattr(t, "hash", None) not in hashes]
+            self._all_torrents_cache = [torrent for torrent in self._all_torrents_cache
+                                        if CleaningPlanner.hash_key(getattr(torrent, "hash", None)) not in hashes]
 
-    def _collect_record_torrent_hashes(self, records: List[dict],
-                                      index: dict, downloaders: list[str] | None = None) -> list[tuple[str, bool]]:
-        """收集整理记录关联的种子哈希，返回 [(hash, 是否可连文件一起删), ...]。
-
-        两层收集（均去重）：
-        1. 记录自带的 download_hash（原始下载种子）；
-        2. 按源路径逐级向上反查下载器任务。
-
-        第二层不再只是「download_hash 缺失时的兜底」：原始下载种子可能已被移除
-        或落在扫描下载器范围外（例如转去保种下载器），此时该目录下同内容的其他
-        种子（不同站点辅种）仍在保种且占用文件。始终反查一次，能命中仍在的种子
-        作为入口，避免整个资源组的辅种被漏删。
-
-        安全性：记录自带的 download_hash 只移除任务、不连带删文件——合集/跨季包
-        无法仅凭 hash 判断文件是否全部属于本单元，盲删会带走同包里未观看的资源。
-        路径反查只有在任务路径与记录源文件路径完全一致（单文件种子）时才允许
-        `delete_file=True`；命中父目录（多文件合包）时只删任务。本单元自己的文件
-        随后由整理记录逐条删除，不影响清理效果。
-        """
-        hashes: List[Tuple[str, bool]] = []
-        order: Dict[str, int] = {}
-
-        def _add(h: str, delete_files: bool = True) -> None:
-            if not h:
-                return
-            if h in order:
-                index_in_list = order[h]
-                # 同一 hash 先以「只删任务」入列、后来又出现「可删文件」时提升权限
-                if delete_files and not hashes[index_in_list][1]:
-                    hashes[index_in_list] = (h, True)
-                return
-            order[h] = len(hashes)
-            hashes.append((h, delete_files))
-
-        by_path = (index or {}).get("by_path") or {}
-        try:
-            protected = {str(Path(p)) for p in self._configured_dirs()}
-        except Exception:
-            protected = set()
-        for record in records:
-            if not self._record_in_clean_scope(record, downloaders):
-                continue
-            download_hash = record.get("download_hash", "")
-            if download_hash:
-                # 合集/跨季包的记录共享同一个 hash，不能据此删除整包文件。
-                _add(download_hash, False)
-            src = record.get("src", "")
-            if not src or not by_path:
-                continue
-            src_path = Path(src)
-            for level, candidate in enumerate((src_path, *src_path.parents)):
-                key = str(candidate)
-                # 不向上越过配置的下载/媒体库根目录，也不无限上溯（最多 3 层）
-                if key in protected or level > 3:
-                    break
-                torrent_hash = by_path.get(key)
-                if not torrent_hash:
-                    continue
-                # 只有任务路径与记录源文件完全相同时才可删除文件；父目录命中
-                # 可能是多文件合包，删文件会带走同包其他资源。
-                safe_files = key == str(src_path)
-                if not safe_files:
-                    logger.info(f"SC 反查命中上级目录任务 {torrent_hash}（{key}），"
-                                f"仅删除任务不删文件: {src}")
-                _add(torrent_hash, safe_files)
-                break
-        return hashes
-
-    def _collect_torrents_to_delete(self, download_hash: str, index: dict) -> List[tuple]:
-        """收集该主种子及其辅种，返回 [(hash, name, is_cross, downloader), ...]（含主种子本身）。
-
-        辅种定义：与主种子共享同一份磁盘文件但任务不同（通常来自不同站点）。
-        判断条件取并集：
-        1. 体积一致且名称一致（同名同内容，旧规则）；
-        2. 体积一致且内容路径一致（content_path 相同）：不同站点添加辅种时常保留
-           各自的原始命名，仅靠同名会漏；共享同一目录即共享同一份文件。
-        删除时必须一并处理辅种，否则残留的辅种会重新占用/锁定文件。用于删种与
-        试运行统计（不执行删除）。
-        """
-        result = []
-        if not download_hash:
-            return result
-        by_hash = (index or {}).get("by_hash") or {}
-        main_t = by_hash.get(download_hash)
-        main_name = self._torrent_name(main_t)
-        main_size = self._torrent_size(main_t)
-        result.append((download_hash, main_name or download_hash, False,
-                       self._torrent_downloader(main_t)))
-        if not main_t:
-            # 主种子不在扫描范围内：拿不到内容信息，无法检索辅种，只删主种子本身
-            return result
-        if not main_size:
-            return result
-        candidates: set = set()
-        # 规则 1：同名同体积
-        candidates.update(((index or {}).get("by_content") or {}).get((main_size, main_name), []))
-        # 规则 2：同内容路径且体积一致；共享保存根目录不能证明共享文件。
-        for attr, bucket in (("content_path", "by_content_path"),):
-            value = str(getattr(main_t, attr, None) or "").strip()
-            if not value:
-                continue
-            key = str(Path(value))
-            for h in ((index or {}).get(bucket) or {}).get(key, []):
-                t = by_hash.get(h)
-                if t and self._torrent_size(t) == main_size:
-                    candidates.add(h)
-        for h in candidates:
-            if h == download_hash:
-                continue
-            t = by_hash.get(h)
-            result.append((h, self._torrent_name(t) or h, True, self._torrent_downloader(t)))
-        return result
+    def _collect_record_torrent_hashes(self, records: List[dict], index: dict,
+                                       downloaders: list[str] | None = None) -> list[tuple[str, bool]]:
+        """兼容旧调用入口，集中收集整理记录关联的种子哈希。"""
+        selected = self._clean_downloader if downloaders is None else downloaders
+        return CleaningPlanner.collect_record_torrent_hashes(
+            records, index, downloaders=selected, configured_dirs=self._planner_configured_dirs())
 
     def _delete_downloader_torrents(self, chain, download_hash, display_name, index,
                                     owner_downloader: str = "",
                                     delete_file: bool = True,
                                     failures: list[str] | None = None,
                                     downloaders: list[str] | None = None,
-                                    stop_event: threading.Event | None = None) -> int:
+                                    stop_event: threading.Event | None = None,
+                                    removed: set[str] | None = None,
+                                    planned: list[tuple] | None = None) -> int:
         """删除主种子及其辅种（cross-seed），返回实际删除的种子数量。
 
         删除请求按种子实际所属下载器下发：MoviePilot 的 remove_torrents 不带下载器名时
@@ -3451,25 +2942,15 @@ class SpaceCleaner(_PluginBase):
         不连带删除同包内其他未观看资源。辅种一律只移除任务、不删文件——辅种可能
         是另一下载器/另一路径上的独立副本，无法安全证明文件归属。
         """
-        if not download_hash:
-            logger.warning(f"SC 无 download_hash，跳过删种: {display_name}")
+        try:
+            to_delete = (planned if planned is not None else
+                         CleaningPlanner.collect_torrents_to_delete(download_hash, index, owner_downloader))
+        except ValueError as exc:
+            logger.warning(f"SC 种子归属冲突，保留 {display_name}: {exc}")
+            if failures is not None:
+                failures.append(str(exc))
             return 0
-        to_delete = self._collect_torrents_to_delete(download_hash, index)
         selected = self._clean_downloader if downloaders is None else downloaders
-        if not ((index or {}).get("by_hash") or {}).get(download_hash):
-            # 种子不在扫描范围内（未选中的下载器 / 已被移除 / 原始种子已不存在）。
-            # 能拿到记录归属下载器时定向删除；拿不到才退回默认下载器尽力而为。
-            if owner_downloader:
-                logger.warning(f"SC 种子 {download_hash} 不在扫描下载器范围内"
-                               f"（记录归属 @{owner_downloader}），按归属下载器尝试删除"
-                               f"且不检索辅种: {display_name}")
-            else:
-                logger.warning(f"SC 种子 {download_hash} 不在扫描下载器范围内，"
-                               f"将按默认下载器尝试删除且不检索辅种: {display_name}")
-            if to_delete:
-                h, name, is_cross, downloader = to_delete[0]
-                if not downloader and owner_downloader:
-                    to_delete[0] = (h, name, is_cross, owner_downloader)
         cross_cnt = sum(1 for item in to_delete if item[2])
         main_cnt = len(to_delete) - cross_cnt
         logger.info(f"SC 准备删种 [{display_name}]: 主种子 {main_cnt} 个" +
@@ -3504,7 +2985,10 @@ class SpaceCleaner(_PluginBase):
                                          downloader=downloader or None):
                     logger.info(f"SC   已删除{role}: {name} ({h}){dl_label}")
                     deleted += 1
-                    deleted_hashes.add(h)
+                    key = CleaningPlanner.hash_key(h)
+                    deleted_hashes.add(key)
+                    if removed is not None and not is_cross:
+                        removed.add(key)
                 else:
                     logger.warning(f"SC   删除{role}未成功: {name} ({h}){dl_label}")
                     if failures is not None:
@@ -3519,34 +3003,6 @@ class SpaceCleaner(_PluginBase):
         self._drop_torrents_from_index(index, deleted_hashes)
         return deleted
 
-    @staticmethod
-    def _torrent_size(t) -> int:
-        """取种子总体积（字节），无法获取时返回 0。"""
-        if t is None:
-            return 0
-        for attr in ("size", "total_size", "totalSize"):
-            v = getattr(t, attr, None)
-            if v:
-                try:
-                    return int(v)
-                except (ValueError, TypeError):
-                    continue
-        return 0
-
-    @staticmethod
-    def _torrent_name(t) -> str:
-        """取种子名称（用于辅种匹配），优先内容名 name，其次 title。"""
-        if t is None:
-            return ""
-        return (getattr(t, "name", None) or getattr(t, "title", None) or "").strip()
-
-    @staticmethod
-    def _torrent_downloader(t) -> str:
-        """取种子所属下载器名称，删种时据此定向下发请求；无法获取时返回空串。"""
-        if t is None:
-            return ""
-        return str(getattr(t, "downloader", None) or "").strip()
-
     def _safe_delete_path(self, path: Path) -> bool:
         """删除文件或目录，返回是否确实删除成功。"""
         try:
@@ -3560,17 +3016,17 @@ class SpaceCleaner(_PluginBase):
             return False
 
     # 判定「残留元数据目录」时使用的视频扩展名（目录内含这些文件则不删除）
-    _LEFTOVER_VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-                            ".iso", ".rmvb", ".rm", ".mpg", ".mpeg", ".m4v", ".webm", ".vob", ".strm"}
+    _LEFTOVER_VIDEO_EXTS = CleaningPlanner.VIDEO_EXTS
     _LEFTOVER_METADATA_EXTS: ClassVar[set[str]] = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
-                               ".srt", ".ass", ".ssa", ".sup", ".sub", ".idx", ".vtt"}
+                                                  *CleaningPlanner.SUBTITLE_EXTS}
     _LEFTOVER_JUNK_NAMES: ClassVar[set[str]] = {".ds_store", "thumbs.db", "desktop.ini"}
 
-    def _dir_is_leftover_metadata(self, path: Path, ignore_paths: Optional[set] = None) -> bool:
+    def _dir_is_leftover_metadata(self, path: Path, ignore_paths: Optional[set] = None, *,
+                                  protect_subtitles: bool = True) -> bool:
         """目录是否为「资源删除后残留的元数据目录」——可安全删除。
 
-        判定为 True 的条件：目录内不含任何子目录，且只剩明确的刮削元数据、
-        字幕或已知系统垃圾。视频、音频、自定义媒体后缀和未知文件均保留。
+        目录内不含任何子目录，且只剩明确的刮削元数据或已知系统垃圾时才可清理。
+        实际清理时，未精确删除的字幕必须连同目录保留。
         这类目录（如某剧删除全部季后仅剩 tvshow.nfo、poster.jpg 的剧名根目录）
         应连同删除。若目录内仍有子目录（如同类目录下的其他剧集、其他季）
         或仍存在视频文件，则返回 False 以停止上溯，避免误删。
@@ -3592,6 +3048,8 @@ class SpaceCleaner(_PluginBase):
                 if e.is_symlink() or not e.is_file():
                     return False
                 suffix = e.suffix.lower()
+                if protect_subtitles and suffix in CleaningPlanner.SUBTITLE_EXTS:
+                    return False
                 if suffix in media_extensions or suffix in self._LEFTOVER_VIDEO_EXTS:
                     return False
                 if suffix not in self._LEFTOVER_METADATA_EXTS and e.name.lower() not in self._LEFTOVER_JUNK_NAMES:
@@ -3660,7 +3118,8 @@ class SpaceCleaner(_PluginBase):
         except Exception as e:
             logger.error(f"SC 删除媒体库目录失败 {media_dir}: {e}")
 
-    def _cleanup_download_dir(self, download_dir: Path, ignore_paths: Optional[set] = None):
+    def _cleanup_download_dir(self, download_dir: Path, ignore_paths: Optional[set] = None, *,
+                              protect_subtitles: bool = False):
         """清理下载目录中残留的空目录。
 
         下载器删种时 delete_file=True 只删除种子对应的文件，不会删除种子所在的
@@ -3675,7 +3134,7 @@ class SpaceCleaner(_PluginBase):
             if self._dir_is_protected(download_dir, self._configured_dirs()):
                 return
             # 检查目录是否为空（或仅剩元数据/垃圾文件、本单元待删文件）
-            if not self._dir_is_leftover_metadata(download_dir, ignore_paths):
+            if not self._dir_is_leftover_metadata(download_dir, ignore_paths, protect_subtitles=protect_subtitles):
                 return  # 目录内仍有子目录或其他视频文件，不清理
             if self._safe_delete_path(download_dir):
                 logger.info(f"SC 已清理下载残留目录: {download_dir}")
@@ -3788,12 +3247,15 @@ class SpaceCleaner(_PluginBase):
                 logger.info("SC-RSS 上一轮刷新仍在进行，跳过本次触发")
                 return
             self._rss_busy = True
+        refresh_started = False
         try:
-            anibt_count = len([1 for _url, is_anibt in sources if is_anibt])
+            anibt_count = sum(1 for _, is_anibt in sources if is_anibt)
             logger.info(f"SC-RSS 开始运行...（AniBT 源 {anibt_count} 个 / 其他源 {len(sources) - anibt_count} 个）")
             # 每轮开始先与插件数据对齐，停止后不进入下载处理。
             self._sync_pb_from_data()
             self._sync_rss_state_from_data()
+            self._rss_begin_refresh()
+            refresh_started = True
             self._rss_anibt_calls = 0
             self._rss_ai_calls = 0
             self._rss_ai_failed = {}
@@ -3801,7 +3263,7 @@ class SpaceCleaner(_PluginBase):
                 return
             if self._rss_wash_mode:
                 # 洗版模式：先收集所有 URL 的条目，统一去重后再下载
-                self._rss_run_dedup(sources)
+                self._rss_run_dedup(sources, _active_refresh=True)
             else:
                 # 普通模式：逐个 URL 处理
                 for url, _is_anibt in sources:
@@ -3809,18 +3271,26 @@ class SpaceCleaner(_PluginBase):
                         logger.info("SC-RSS 收到停止信号，结束本轮")
                         break
                     try:
-                        self._rss_proc(url)
+                        self._rss_proc(url, _active_refresh=True)
                     except Exception as e:
                         logger.error(f"RSS url err {url} {e}")
         except Exception as e:
             # 单条报文异常不应让调度线程抛出未处理异常（APScheduler 只会记录堆栈）
             logger.error(f"SC-RSS 本轮刷新异常: {e}")
         finally:
-            with self._run_lock:
-                self._rss_busy = False
-            # 运行期间只标记的 AniBT 映射缓存在这里统一落盘
-            if getattr(self, "_rss_anibt_dirty", False):
-                self._save_anibt_cache(force=True)
+            try:
+                # 读取失败时内存可能仍是上轮快照，不能覆盖页面或其他实例的新记录。
+                if refresh_started:
+                    self._rss_finalize_unknown_and_end()
+                    self._rss_save_dedup()
+            except Exception as exc:
+                logger.error(f"SC-RSS 状态保存失败: {exc}")
+            finally:
+                with self._run_lock:
+                    self._rss_busy = False
+                # 运行期间只标记的 AniBT 映射缓存在这里统一落盘
+                if refresh_started and getattr(self, "_rss_anibt_dirty", False):
+                    self._save_anibt_cache(force=True)
         logger.info("SC-RSS 运行完成")
 
     def _rss_parse(self, url: str):
@@ -3846,17 +3316,223 @@ class SpaceCleaner(_PluginBase):
             logger.warning(f"SC-RSS 解析 RSS 异常（直连）[{url}]: {e}")
             return False
 
-    def _rss_run_dedup(self, sources: List[Tuple[str, bool]]):
-        """洗版模式（一集一个槽位）：收集所有 URL 的 RSS 条目，播放进度低于阈值时触发洗版；
-        同一集有多个版本时只下载最早发布的版本，已洗版下载过的集在后续刷新中不再重复下载。
+    def _make_rss_state(self) -> RssState:
+        """构建或复用唯一的 RSS 状态对象，并绑定现有持久化字典。"""
+        state = getattr(self, "_rss_state", None)
+        if (state is None or state.seen is not getattr(self, "_rss_seen", None)
+                or state.washed is not getattr(self, "_rss_washed", None)
+                or state.failures is not getattr(self, "_rss_fail", None)):
+            state = RssState(
+                getattr(self, "_rss_seen", {}), getattr(self, "_rss_washed", {}),
+                getattr(self, "_rss_fail", {}), seen_max=self._rss_seen_max,
+                washed_max=self._rss_washed_max, failure_max=self._rss_fail_max,
+                failure_keep=self._rss_fail_keep,
+            )
+            self._rss_state = state
+        return state
 
-        AniBT 源（RSS 链接里带 bgmId 的番剧 RSS、或站点在 anibt.net 的订阅 RSS）优先走
-        `_rss_id_anibt`：先用链接里的 bgmId/episode 锁定番剧与集号，必要时由「AniBT 识别补强」
-        先调 torrent-match 解析番剧，再交给 TMDB 识别；失败才回退通用标题识别。
-        """
-        from collections import OrderedDict
-        all_candidates = OrderedDict()  # dedup_key -> (item, m, meta, s_season, se_fmt, ts)
-        pending_seen = set()  # 取消时恢复本轮未提交的报文，成功提交的仍保持去重
+    def _rss_begin_refresh(self) -> None:
+        """原子开始一次 RSS 刷新。"""
+        with self._rss_lk:
+            self._make_rss_state().begin_refresh()
+
+    def _rss_end_refresh(self) -> None:
+        """原子释放本轮临时去重预留。"""
+        with self._rss_lk:
+            self._make_rss_state().end_refresh()
+
+    def _rss_reserve(self, key: str) -> bool:
+        """并发安全地取得一条 RSS 报文的本轮处理权。"""
+        with self._rss_lk:
+            return self._make_rss_state().reserve(key)
+
+    def _rss_finish(self, key: str, outcome: RssOutcome, *, wash_key: str = "",
+                    title: str = "") -> bool:
+        """并发安全地提交一条 RSS 报文的最终状态。"""
+        with self._rss_lk:
+            return self._make_rss_state().finish(key, outcome, wash_key=wash_key, title=title)
+
+    def _rss_finalize(self, deferred: set[str] | None = None) -> None:
+        """并发安全地完成所有尚未解析结果的 RSS 预留。"""
+        with self._rss_lk:
+            self._make_rss_state().finalize(deferred)
+
+    def _rss_finalize_unresolved(self) -> None:
+        self._rss_defer_reserved(end=False)
+
+    def _rss_finalize_unknown_and_end(self) -> None:
+        self._rss_defer_reserved(end=True)
+
+    def _rss_defer_reserved(self, *, end: bool) -> None:
+        """异常或取消时延后未决报文；整轮退出时还要在同一把锁内释放预留。"""
+        with self._rss_lk:
+            state = self._make_rss_state()
+            state.finalize(state.reserved - state.resolved)
+            if end:
+                state.end_refresh()
+
+    def _rss_run_dedup(self, sources: List[Tuple[str, bool]], *, _active_refresh: bool = False):
+        self._rss_process(self._rss_run_dedup_impl, sources, _active_refresh)
+
+    def _rss_proc(self, url: str, *, _active_refresh: bool = False):
+        self._rss_process(self._rss_proc_impl, url, _active_refresh)
+
+    def _rss_process(self, process, source, active_refresh: bool):
+        """独立调用自己管理预留；多源刷新共享预留，每次退出均保存已完成的状态。"""
+        if not active_refresh:
+            self._rss_begin_refresh()
+        try:
+            process(source)
+        except Exception:
+            self._rss_finalize_unresolved()
+            raise
+        finally:
+            try:
+                self._rss_save_dedup()
+            except Exception as exc:
+                logger.warning(f"SC-RSS 状态保存失败: {exc}")
+            finally:
+                if not active_refresh:
+                    self._rss_end_refresh()
+
+    def _rss_entries(self, items, stop_event, *, wash=False):
+        """先预留再过滤，拒绝的报文也计入本轮新报文且不重复处理。"""
+        for item in items:
+            if stop_event.is_set():
+                if wash:
+                    logger.info("SC-RSS 收到停止信号，结束本轮")
+                break
+            title = item.get("title", "")
+            key = item.get("enclosure") or item.get("link", "")
+            if title and key and self._rss_reserve(key):
+                yield item, title, key
+
+    def _rss_matches(self, item, title) -> bool:
+        if self._rss_inc and not re.search(self._rss_inc, title, re.IGNORECASE):
+            return False
+        if self._rss_exc and re.search(self._rss_exc, title, re.IGNORECASE):
+            return False
+        size = item.get("size") or 0
+        if self._rss_sz and size > 0:
+            lo, hi = 0, float("inf")
+            bounds = self._rss_sz.split("-")
+            try:
+                if bounds[0]:
+                    lo = float(bounds[0])
+                if len(bounds) > 1 and bounds[1]:
+                    hi = float(bounds[1])
+            except ValueError:
+                pass  # 保留在错误字段之前已解析的下限
+            gb = size / (1024 ** 3)
+            if gb < lo or gb > hi:
+                return False
+        return True
+
+    def _rss_skip(self, action, title, reason, notice, text):
+        self._rss_log(action, title, reason)
+        if self._rss_ntf:
+            self.post_message(title=f"SC-RSS{notice}", text=text)
+
+    def _rss_wash_media(self, item, title, key, feed, deferred):
+        """AniBT 源先按链接匹配，通用识别失败或缺 TMDB ID 时依次尝试 AniBT 和智能助手。"""
+        def recover(reason):
+            result = self._rss_anibt_fallback(item, title, reason)
+            if result[0] and result[1]:
+                return result
+            return self._rss_ai_fallback(item, title, reason, deferred=deferred)
+
+        m, meta, name = self._rss_id_anibt(item, title, feed) if feed is not None else (None, None, "")
+        if not m or not meta:
+            m, meta, name = self._rss_id(item, title)
+        if not m or not meta:
+            m, meta, name = recover("报文标题识别失败")
+            if key in deferred:
+                return
+            if not m or not meta:
+                self._rss_skip("识别失败", title, "", "识别失败", f"资源无法识别: {title}")
+                return
+        if not m.tmdb_id:
+            m, meta, name = recover("TMDB API 未识别到媒体（无 TMDB ID）")
+            if key in deferred:
+                return
+            if not m or not meta:
+                self._rss_skip("跳过无TMDB", title, "未识别到 TMDB ID", "跳过", f"未识别到 TMDB ID: {title}")
+                return
+        is_tv = getattr(m, "type", None) == MediaType.TV or m.season is not None or meta.begin_episode is not None
+        if not is_tv:
+            return m, meta, None, None, "电影"
+
+        season, episode = self._rss_tv_season_episode(m, meta, name)
+        if episode is None:
+            m, meta, name = self._rss_ai_fallback(item, title, "电视剧未识别到集号", deferred=deferred)
+            if key in deferred:
+                return
+            if m and meta:
+                season, episode = self._rss_tv_season_episode(m, meta, name)
+            if episode is None:
+                self._rss_skip("跳过无集号", title, "电视剧未识别到集号", "跳过", f"电视剧未识别到集号: {title}")
+                return
+        return self._rss_review_episode(item, title, key, deferred, m, meta, season, episode)
+
+    def _rss_review_episode(self, item, title, key, deferred, m, meta, season, episode):
+        """先复核分季策略，再对最终采用的季集执行跨度保护，避免把绝对集号当季内集号。"""
+        def review(reason, cached, *, gap=False):
+            media, parsed, name = self._rss_ai_fallback(
+                item, title, reason, cached_seasons=cached, deferred=deferred)
+            if key in deferred or not media or not parsed:
+                return
+            s, e = self._rss_tv_season_episode(media, parsed, name)
+            if gap:
+                if e is None or self._rss_ep_gap_hit(media, s, e) is not None:
+                    return
+            else:
+                known = self._rss_cached_seasons(media.tmdb_id) if media.tmdb_id else []
+                if e is None or (known and s not in known):
+                    return
+            label = f"S{s:02d}E{e:02d}"
+            self._rss_log("智能助手复核命中" if gap else "智能助手兜底命中", media.title, f"改用智能助手识别结果 {label}")
+            return media, parsed, s, e, label
+
+        label = f"S{season:02d}E{episode:02d}"
+        cached = self._rss_cached_seasons(m.tmdb_id)
+        if cached and season not in cached:
+            seasons = "、".join(f"S{s:02d}" for s in cached)
+            detail = f"RSS={label}，播放缓存季={seasons}"
+            # 新季尚无播放缓存，TMDB 确认存在时正常放行。
+            new_season = season > max(cached) and self._rss_tmdb_season_exists(m.tmdb_id, season)
+            if new_season is None:
+                deferred.add(key)
+                self._rss_log("新一季待确认", m.title, f"{detail}，TMDB 季清单暂不可用，下轮重试")
+                return
+            if new_season:
+                self._rss_log("新一季放行", m.title, f"{detail}，TMDB 存在该季")
+            else:
+                fixed = review(f"报文季号 {label} 与播放缓存季（{seasons}）不一致", cached)
+                if key in deferred:
+                    return
+                if not fixed:
+                    self._rss_skip("跳过季号不一致", m.title, f"{detail}，疑似分季策略不同", "季号不一致",
+                                   f"资源: {m.title}\nRSS识别: {label}\n播放缓存季: {seasons}\n疑似分季策略不同，已跳过下载")
+                    return
+                m, meta, season, episode, label = fixed
+
+        gap = self._rss_ep_gap_hit(m, season, episode)
+        if gap is None:
+            return m, meta, season, episode, label
+        reason, _ = gap
+        message = "已跳过下载（未开启智能助手复核）"
+        if self._rss_ai_identify:
+            fixed = review(reason + "，集号疑似异常，请复核并给出正确的季集", self._rss_cached_seasons(m.tmdb_id), gap=True)
+            if fixed or key in deferred:
+                return fixed
+            message = "智能助手复核后集号仍异常，已跳过下载"
+        self._rss_skip("跳过集号跨度异常", m.title, reason, "跳过集号异常",
+                       f"资源: {m.title}\n识别: {label}\n{reason}\n{message}")
+
+    def _rss_run_dedup_impl(self, sources: List[Tuple[str, bool]]):
+        """洗版模式：播放进度低于阈值时，每集只提交所有源中发布最早的合格版本。"""
+        candidates = {}  # dict 保留每个槽位首次出现的顺序，替换版本不改变提交顺序
+        deferred = set()  # 本轮仍去重，落盘前撤回尚未获得识别或筛选机会的报文
         total_items = 0
         stop_event = self._stop_event
         for url, is_anibt in sources:
@@ -3869,256 +3545,95 @@ class SpaceCleaner(_PluginBase):
                 logger.info(f"SC-RSS 未获取到新报文: {url}")
                 continue
             total_items += len(items)
-            for item in items:
-                if stop_event.is_set():
-                    logger.info("SC-RSS 收到停止信号，结束本轮")
-                    break
-                t = item.get("title", "")
-                e = item.get("enclosure", "") or item.get("link", "")
-                if not t or not e:
+            for item, title, key in self._rss_entries(items, stop_event, wash=True):
+                if not self._rss_matches(item, title):
                     continue
-                with self._rss_lk:
-                    if e in self._rss_seen:
-                        continue
-                    self._rss_seen[e] = None
-                    pending_seen.add(e)
-                if self._rss_inc and not re.search(self._rss_inc, t, re.IGNORECASE):
+                result = self._rss_wash_media(item, title, key, feed if is_anibt else None, deferred)
+                if not result:
                     continue
-                if self._rss_exc and re.search(self._rss_exc, t, re.IGNORECASE):
-                    continue
-                if self._rss_sz:
-                    sz = item.get("size", 0) or 0
-                    if sz > 0:
-                        lo, hi = 0, float("inf")
-                        p = self._rss_sz.split("-")
-                        try:
-                            if len(p) >= 1 and p[0]:
-                                lo = float(p[0])
-                            if len(p) >= 2 and p[1]:
-                                hi = float(p[1])
-                        except ValueError:
-                            pass
-                        gb = sz / (1024 ** 3)
-                        if gb < lo or gb > hi:
-                            continue
-                m, meta, video_name = None, None, ""
-                if is_anibt:
-                    # AniBT 源：优先用链接里的 bgmId/episode 锁定番剧与季集，
-                    # 未取到 bgmId 时由「AniBT 识别补强」优先调 torrent-match 解析番剧。
-                    m, meta, video_name = self._rss_id_anibt(item, t, feed)
-                if not m or not meta:
-                    m, meta, video_name = self._rss_id(item, t)
-                if not m or not meta:
-                    # 通用识别失败：非 AniBT 源可由 AniBT 标题匹配兜底，最后交给智能助手
-                    ab_m, ab_meta, ab_name = self._rss_anibt_fallback(item, t, "报文标题识别失败")
-                    if ab_m and ab_meta:
-                        m, meta, video_name = ab_m, ab_meta, ab_name
-                    else:
-                        # AniBT 也未命中：交给智能助手接管识别（并尝试写入自定义识别词）
-                        ai_m, ai_meta, ai_name = self._rss_ai_fallback(item, t, "报文标题识别失败")
-                        if ai_m and ai_meta:
-                            m, meta, video_name = ai_m, ai_meta, ai_name
-                        else:
-                            self._rss_log("识别失败", t)
-                            if self._rss_ntf:
-                                self.post_message(title="SC-RSS识别失败",
-                                                  text=f"资源无法识别: {t}")
-                            continue
-                # 跳过无 TMDB ID 的识别结果
-                if not m.tmdb_id:
-                    ab_m, ab_meta, ab_name = self._rss_anibt_fallback(item, t, "TMDB API 未识别到媒体（无 TMDB ID）")
-                    if ab_m and ab_meta:
-                        m, meta, video_name = ab_m, ab_meta, ab_name
-                    else:
-                        ai_m, ai_meta, ai_name = self._rss_ai_fallback(item, t, "TMDB API 未识别到媒体（无 TMDB ID）")
-                        if ai_m and ai_meta:
-                            m, meta, video_name = ai_m, ai_meta, ai_name
-                        else:
-                            self._rss_log("跳过无TMDB", t, "未识别到 TMDB ID")
-                            if self._rss_ntf:
-                                self.post_message(title="SC-RSS跳过",
-                                                  text=f"未识别到 TMDB ID: {t}")
-                            continue
-                # 判断电视剧 / 电影，电视剧用 MP 剧集解析引擎重新提取季/集
-                is_tv = (getattr(m, "type", None) == MediaType.TV) or (m.season is not None) or (meta.begin_episode is not None)
-                if is_tv:
-                    s_season, s_episode = self._rss_tv_season_episode(m, meta, video_name)
-                    # 电视剧无集号则交给智能助手兜底，仍失败才跳过
-                    if s_episode is None:
-                        ai_m, ai_meta, ai_name = self._rss_ai_fallback(item, t, "电视剧未识别到集号")
-                        if ai_m and ai_meta:
-                            m, meta, video_name = ai_m, ai_meta, ai_name
-                            s_season, s_episode = self._rss_tv_season_episode(m, meta, video_name)
-                    if s_episode is None:
-                        self._rss_log("跳过无集号", t, "电视剧未识别到集号")
-                        if self._rss_ntf:
-                            self.post_message(title="SC-RSS跳过",
-                                              text=f"电视剧未识别到集号: {t}")
+                m, meta, season, episode, label = result
+                progress = self._rss_ck(m, meta, season, episode)
+                if episode is not None:
+                    latest = self._rss_latest_watched_ep(m.tmdb_id, season)
+                    if latest is not None and episode < latest:
+                        self._rss_skip("跳过旧集", m.title, f"{label} 已看到 E{latest:02d}，跳过更早的集", "跳过旧集",
+                                       f"{m.title} {label} 已看到第{latest}集，跳过旧集")
                         continue
-                else:
-                    s_season, s_episode = None, None
-                if is_tv:
-                    se_fmt = f"S{int(s_season):02d}E{int(s_episode):02d}" if s_episode is not None else f"S{int(s_season):02d}"
-                    # 同一 TMDB 已有播放缓存但季号不一致时，交给智能助手复核季集，仍不一致才跳过。
-                    cached_seasons = self._rss_cached_seasons(m.tmdb_id)
-                    if cached_seasons and int(s_season) not in cached_seasons:
-                        cached_text = "、".join(f"S{season:02d}" for season in cached_seasons)
-                        # 新一季开播时播放缓存里自然还没有该季记录：季号大于缓存最新季、
-                        # 且 TMDB 确实存在这一季时按正常更新放行，不能误判成「分季策略不同」。
-                        new_season = (int(s_season) > max(cached_seasons)
-                                      and self._rss_tmdb_season_exists(m.tmdb_id, int(s_season)))
-                        fb_ok = new_season
-                        if new_season:
-                            self._rss_log("新一季放行", m.title,
-                                          f"RSS={se_fmt}，播放缓存季={cached_text}，TMDB 存在该季")
-                        else:
-                            ai_m, ai_meta, ai_name = self._rss_ai_fallback(
-                                item, t, f"报文季号 {se_fmt} 与播放缓存季（{cached_text}）不一致",
-                                cached_seasons=cached_seasons)
-                            if ai_m and ai_meta:
-                                ai_season, ai_episode = self._rss_tv_season_episode(ai_m, ai_meta, ai_name)
-                                ai_cached = self._rss_cached_seasons(ai_m.tmdb_id) if ai_m.tmdb_id else []
-                                if ai_episode is not None and (not ai_cached or int(ai_season) in ai_cached):
-                                    m, meta, video_name = ai_m, ai_meta, ai_name
-                                    s_season, s_episode = ai_season, ai_episode
-                                    se_fmt = f"S{int(s_season):02d}E{int(s_episode):02d}"
-                                    self._rss_log("智能助手兜底命中", m.title, f"改用智能助手识别结果 {se_fmt}")
-                                    fb_ok = True
-                        if not fb_ok:
-                            self._rss_log("跳过季号不一致", m.title,
-                                          f"RSS={se_fmt}，播放缓存季={cached_text}，疑似分季策略不同")
-                            if self._rss_ntf:
-                                self.post_message(
-                                    title="SC-RSS季号不一致",
-                                    text=f"资源: {m.title}\nRSS识别: {se_fmt}\n播放缓存季: {cached_text}\n"
-                                         "疑似分季策略不同，已跳过下载"
-                                )
-                            continue
-                else:
-                    se_fmt = "电影"
-                # 集号跨度保护：识别集号比播放缓存中该季最新集数大出阈值时视为识别异常
-                # （常见于番剧绝对集号被当成季内集号），默认直接跳过下载；开启智能助手识别兜底时
-                # 先交给智能助手复核，复核出的季集不再超跨度才继续下载，复核后仍异常则跳过并通知。
-                gap = self._rss_ep_gap_hit(m, s_season, s_episode)
-                if gap is not None:
-                    gap_reason, _gap_known = gap
-                    gap_fixed = False
-                    if self._rss_ai_identify:
-                        ai_m, ai_meta, ai_name = self._rss_ai_fallback(
-                            item, t, gap_reason + "，集号疑似异常，请复核并给出正确的季集",
-                            cached_seasons=self._rss_cached_seasons(m.tmdb_id))
-                        if ai_m and ai_meta:
-                            ai_season, ai_episode = self._rss_tv_season_episode(ai_m, ai_meta, ai_name)
-                            if ai_episode is not None and self._rss_ep_gap_hit(
-                                    ai_m, ai_season, ai_episode) is None:
-                                m, meta, video_name = ai_m, ai_meta, ai_name
-                                s_season, s_episode = ai_season, ai_episode
-                                se_fmt = f"S{int(s_season):02d}E{int(s_episode):02d}"
-                                self._rss_log("智能助手复核命中", m.title,
-                                              f"改用智能助手识别结果 {se_fmt}")
-                                gap_fixed = True
-                    if not gap_fixed:
-                        self._rss_log("跳过集号跨度异常", m.title, gap_reason)
-                        if self._rss_ntf:
-                            self.post_message(
-                                title="SC-RSS跳过集号异常",
-                                text=f"资源: {m.title}\n识别: {se_fmt}\n{gap_reason}\n"
-                                     + ("智能助手复核后集号仍异常，已跳过下载"
-                                        if self._rss_ai_identify else "已跳过下载（未开启智能助手复核）")
-                            )
-                        continue
-                cr = self._rss_ck(m, meta, s_season, s_episode)
-                # 洗版模式：若该季已有更新集的播放记录，则跳过之前的所有旧集
-                # 例：缓存中已有第 10 集记录，则该季 1-9 集不再洗版下载
-                if is_tv and s_episode is not None:
-                    latest_ep = self._rss_latest_watched_ep(m.tmdb_id, s_season)
-                    if latest_ep is not None and int(s_episode) < latest_ep:
-                        self._rss_log("跳过旧集", m.title,
-                                      f"{se_fmt} 已看到 E{latest_ep:02d}，跳过更早的集")
-                        if self._rss_ntf:
-                            self.post_message(title="SC-RSS跳过旧集",
-                                              text=f"{m.title} {se_fmt} 已看到第{latest_ep}集，跳过旧集")
-                        continue
-                # 洗版模式：播放进度低于阈值才触发洗版
-                if cr["s"]:
-                    # 已看完（进度 >= 阈值），跳过
-                    self._rss_log("跳过", m.title, cr["r"])
-                    if self._rss_ntf:
-                        self.post_message(title="SC-RSS跳过",
-                                          text=f"{m.title} {se_fmt} {cr['r']}")
+                if progress["s"]:
+                    self._rss_skip("跳过", m.title, progress["r"], "跳过", f"{m.title} {label} {progress['r']}")
                     continue
                 # 规则筛选必须早于同集版本选择，否则较早的违规版本会挤掉合格版本。
-                if not self._rss_rule_pass(item, m):
+                allowed = self._rss_rule_pass(item, m)
+                if allowed is None:
+                    deferred.add(key)
+                if not allowed:
                     continue
                 if stop_event.is_set():
                     break
-                # 构造去重 key：电视剧按 tmdb+季+集，电影按 tmdb，缺字段时用 enclosure
-                if is_tv and m.tmdb_id and s_episode is not None:
-                    dedup_key = (m.tmdb_id, int(s_season), int(s_episode))
-                elif m.tmdb_id and not is_tv:
-                    dedup_key = ("movie", m.tmdb_id)
-                elif m.tmdb_id:
-                    dedup_key = ("tmdb", m.tmdb_id, int(s_season))
+                if not m.tmdb_id:
+                    slot = ("enclosure", key)
+                elif episode is None:
+                    slot = ("movie", m.tmdb_id)
                 else:
-                    dedup_key = ("enclosure", item.get("enclosure", "") or item.get("link", ""))
-                # 一集一个槽位：该集在之前的刷新中已洗版下载过，则不再重复下载
-                ep_key = self._rss_wash_key(dedup_key)
-                if ep_key and ep_key in self._rss_washed:
-                    self._rss_log("洗版跳过", m.title, f"{se_fmt} 已洗版下载过")
+                    slot = (m.tmdb_id, season, episode)
+                wash_key = self._rss_wash_key(slot)
+                if wash_key and wash_key in self._rss_washed:
+                    self._rss_log("洗版跳过", m.title, f"{label} 已洗版下载过")
                     continue
                 ts = self._rss_pubts(item)
-                if dedup_key in all_candidates:
-                    # 同一集有多个版本时，只保留发布时间最早的版本
-                    if self._rss_earlier(ts, all_candidates[dedup_key][5]):
-                        all_candidates[dedup_key] = (item, m, meta, s_season, se_fmt, ts)
-                        self._rss_log("洗版替换", m.title, f"{se_fmt} 选用更早发布版本")
-                    else:
-                        self._rss_log("洗版去重跳过", m.title, f"{se_fmt} 已有更早版本")
-                    continue
-                all_candidates[dedup_key] = (item, m, meta, s_season, se_fmt, ts)
-        logger.info(f"SC-RSS 报文处理完成：获取 {total_items} 条，过滤后剩余 {len(all_candidates)} 条待处理")
-        # 统一下载去重后的条目
-        dc = 0
-        for dedup_key, payload in all_candidates.items():
+                if slot in candidates:
+                    if not self._rss_earlier(ts, candidates[slot][0]):
+                        self._rss_log("洗版去重跳过", m.title, f"{label} 已有更早版本")
+                        continue
+                    self._rss_log("洗版替换", m.title, f"{label} 选用更早发布版本")
+                candidates[slot] = ts, item, key, m, meta, label, wash_key
+        logger.info(f"SC-RSS 报文处理完成：获取 {total_items} 条，过滤后剩余 {len(candidates)} 条待处理")
+        for _, item, key, m, meta, label, wash_key in candidates.values():
             if stop_event.is_set():
                 break
-            item, m, meta, s_season, se_fmt, ts = payload
-            if self._rss_dl_add(item, m, meta, rule_checked=True):
-                pending_seen.discard(item.get("enclosure", "") or item.get("link", ""))
-                dc += 1
-                ep_key = self._rss_wash_key(dedup_key)
-                if ep_key:
-                    # 同时缓存媒体标题：识别缓存被清理或走 AniBT 专用识别时，
-                    # 「RSS 记录」仍能显示可读标题而不是裸 TMDB ID。
-                    self._rss_washed[ep_key] = str(getattr(m, "title", "") or "").strip()
-                self._rss_log("下载", m.title)
-                self._rss_fail_clear(item.get("enclosure", "") or item.get("link", ""))
-                if self._rss_ntf:
-                    self.post_message(title="SC-RSS 已添加下载",
-                                      text=self._rss_notify_text(item, meta, m, se_fmt))
-            else:
-                if stop_event.is_set():
-                    with self._rss_lk:
-                        self._rss_seen.pop(item.get("enclosure", "") or item.get("link", ""), None)
-                    break
-                # 推送下载器失败（离线/空间不足/超时）不能算「已处理」，
-                # 否则该发布会被永久跳过；撤销去重标记，下一轮重新尝试（最多 _rss_fail_max 次）。
-                failed_key = item.get("enclosure", "") or item.get("link", "")
-                retry = self._rss_fail_note(failed_key)
-                if failed_key and retry:
-                    with self._rss_lk:
-                        self._rss_seen.pop(failed_key, None)
-                self._rss_log("下载失败", item.get("title", ""),
-                              "推送下载器失败" + ("，下一轮重试" if retry
-                                                else f"，已连续失败 {self._rss_fail_max} 次，不再重试"))
-                if self._rss_ntf:
-                    self.post_message(title="SC-RSS 添加失败",
-                                      text=f"名称: {m.title} {se_fmt}")
+            if not self._rss_submit(item, key, meta, stop_event, m, label, wash_key):
+                break
+        # 停止时仅延后尚未提交的预留；成功和失败的报文已由 finish 标记为 resolved。
         if stop_event.is_set():
-            with self._rss_lk:
-                for enclosure in pending_seen:
-                    self._rss_seen.pop(enclosure, None)
+            self._rss_finalize_unresolved()
+        else:
+            self._rss_finalize(deferred)
         self._rss_save_dedup()
+
+    def _rss_submit(self, item, key, meta, stop_event, media=None, label="", wash_key="") -> bool:
+        """提交已过规则的资源。仅在取消提交时返回 False，通知异常不影响下载结果。"""
+        title = item.get("title", "")
+        wash = media is not None
+        success = (self._rss_dl_add(item, media, meta, rule_checked=True) if wash
+                   else self._rss_add_direct(item, rule_checked=True))
+        if success:
+            if wash:
+                self._rss_finish(key, RssOutcome.SUCCESS, wash_key=wash_key or "",
+                                 title=str(getattr(media, "title", "") or ""))
+                self._rss_log("下载", media.title)
+            else:
+                self._rss_log("下载", title)
+                self._rss_finish(key, RssOutcome.SUCCESS)
+        elif stop_event.is_set():
+            self._rss_finish(key, RssOutcome.DEFERRED)
+            return False
+        else:
+            # 下载器离线等失败应撤销去重并重试，达到上限后才永久跳过。
+            retry = self._rss_finish(key, RssOutcome.FAILED)
+            reason = "推送下载器失败" if wash else "添加下载器失败"
+            reason += "，下一轮重试" if retry else f"，已连续失败 {self._rss_fail_max} 次，不再重试"
+            self._rss_log("下载失败", title, reason)
+        if self._rss_ntf:
+            try:
+                if success:
+                    text = self._rss_notify_text(item, meta, media, label) if wash else self._rss_notify_text(item, meta)
+                    self.post_message(title="SC-RSS 已添加下载", text=text)
+                else:
+                    name = f"{media.title} {label}" if wash else title
+                    self.post_message(title="SC-RSS 添加失败", text=f"名称: {name}")
+            except Exception as exc:
+                logger.warning(f"SC-RSS 下载{'成功' if success else '失败'}后的通知失败: {exc}")
+        return True
 
     @staticmethod
     def _rss_wash_key(dedup_key) -> Optional[str]:
@@ -4126,9 +3641,9 @@ class SpaceCleaner(_PluginBase):
         电视剧 (tmdb_id, season, episode) -> "{tmdbid}:SxxExx"；
         电影 ("movie", tmdb_id) -> "{tmdbid}:M"；其余返回 None。"""
         if isinstance(dedup_key, tuple) and len(dedup_key) == 3 and not isinstance(dedup_key[0], str):
-            return f"{dedup_key[0]}:S{int(dedup_key[1]):02d}E{int(dedup_key[2]):02d}"
+            return PlaybackKey.tv_episode(*dedup_key).serialize()
         if isinstance(dedup_key, tuple) and len(dedup_key) == 2 and dedup_key[0] == "movie":
-            return f"{dedup_key[1]}:M"
+            return PlaybackKey.movie(dedup_key[1]).serialize()
         return None
 
     @staticmethod
@@ -4168,44 +3683,10 @@ class SpaceCleaner(_PluginBase):
 
     @staticmethod
     def _load_rss_fail(raw: Any) -> Dict[str, int]:
-        """载入下载失败计数，忽略非法条目。"""
-        records: Dict[str, int] = {}
-        if isinstance(raw, dict):
-            for key, value in raw.items():
-                text = str(key or "").strip()
-                if not text:
-                    continue
-                try:
-                    count = int(value)
-                except (TypeError, ValueError):
-                    continue
-                if count > 0:
-                    records[text] = count
-        return records
-
-    def _rss_fail_note(self, key: str) -> bool:
-        """记录一次下载失败，返回是否还应重试（未达上限）。"""
-        if not key:
-            return True
-        with self._rss_lk:
-            count = int(self._rss_fail.get(key, 0)) + 1
-            self._rss_fail[key] = count
-            if len(self._rss_fail) > self._rss_fail_keep:
-                self._rss_fail = dict(list(self._rss_fail.items())[-self._rss_fail_keep:])
-            snapshot = dict(self._rss_fail)
-        self.save_data("rss_fail_count", snapshot)
-        return count < self._rss_fail_max
-
-    def _rss_fail_clear(self, key: str) -> None:
-        """下载成功后清除失败计数。"""
-        if not key:
-            return
-        with self._rss_lk:
-            if key not in self._rss_fail:
-                return
-            self._rss_fail.pop(key, None)
-            snapshot = dict(self._rss_fail)
-        self.save_data("rss_fail_count", snapshot)
+        """兼容入口：由 RSS 状态模型清洗失败计数数据。"""
+        state = RssState()
+        state.load([], {}, raw)
+        return state.failures
 
     @staticmethod
     def _load_rss_washed(raw: Any) -> Dict[str, str]:
@@ -4214,29 +3695,9 @@ class SpaceCleaner(_PluginBase):
         兼容三种历史形态：新版 dict（键 -> 标题）、旧版键列表、以及带 k/t 字段的
         字典列表。旧数据没有标题时存空串，页面展示再回退到识别缓存里的标题。
         """
-        records: Dict[str, str] = {}
-        if isinstance(raw, dict):
-            for key, value in raw.items():
-                text = str(key or "").strip()
-                if not text:
-                    continue
-                if isinstance(value, dict):
-                    title = value.get("t") or value.get("title") or ""
-                else:
-                    title = value or ""
-                records[text] = str(title).strip()
-        elif isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, dict):
-                    text = str(item.get("k") or item.get("key") or "").strip()
-                    if not text:
-                        continue
-                    records[text] = str(item.get("t") or item.get("title") or "").strip()
-                else:
-                    text = str(item or "").strip()
-                    if text:
-                        records.setdefault(text, "")
-        return records
+        state = RssState()
+        state.load([], raw, {})
+        return state.washed
 
     def _resolve_washed_titles(self, tmdb_ids: List[str]) -> Dict[str, str]:
         """按 TMDB ID 查询媒体标题，供下载历史缺失的旧洗版记录补标题（最多 10 个）。"""
@@ -4272,8 +3733,9 @@ class SpaceCleaner(_PluginBase):
         （下载时已写入 media_id + 标题）反查一次并落盘；查不到的记录保持空标题，
         页面仍回退到识别缓存。只在存在缺标题的记录时执行。
         """
-        pending = {str(key).split(":", 1)[0] for key, title in self._rss_washed.items()
-                   if not str(title or "").strip()}
+        pending = {str(parsed.tmdb_id) for key, title in self._rss_washed.items()
+                   if not str(title or "").strip()
+                   and (parsed := PlaybackKey.parse(key)) is not None}
         pending = {item for item in pending if item.isdigit()}
         if not pending:
             return 0
@@ -4317,7 +3779,8 @@ class SpaceCleaner(_PluginBase):
             for key, title in list(self._rss_washed.items()):
                 if str(title or "").strip():
                     continue
-                text = found.get(str(key).split(":", 1)[0])
+                parsed = PlaybackKey.parse(key)
+                text = found.get(str(parsed.tmdb_id)) if parsed else None
                 if text:
                     self._rss_washed[key] = text
                     updated += 1
@@ -4332,32 +3795,36 @@ class SpaceCleaner(_PluginBase):
         页面上的「清除已处理报文 / 清除洗版记录」由另一插件实例处理时，调度线程
         里的内存副本不会自动更新，若不重新载入会出现「清了还在跳过」的假象。
         """
-        seen_raw = self.get_data("rss_seen") or []
-        washed_raw = self.get_data("rss_washed")
-        fail_raw = self.get_data("rss_fail_count")
         with self._rss_lk:
-            self._rss_seen = dict.fromkeys(str(x) for x in seen_raw if x)
-            self._rss_washed = self._load_rss_washed(washed_raw)
-            self._rss_fail = self._load_rss_fail(fail_raw)
+            self._make_rss_state().load(
+                self.get_data("rss_seen") or [], self.get_data("rss_washed"),
+                self.get_data("rss_fail_count"))
 
-    def _rss_save_dedup(self) -> None:
+    def _rss_save_dedup(self, *, save_seen: bool = True, save_washed: bool = True) -> None:
         """裁剪并持久化 RSS 去重容器。
 
         _rss_seen / _rss_washed 用 dict 保留插入顺序，超限时丢弃最早记录；
         旧实现用 set 转 list 后切片，丢弃的是随机记录，会导致老资源重复下载。
         洗版记录同时保存媒体标题，页面无需再依赖识别缓存即可显示可读标题。
+        页面清除操作仅写入指定范围，避免用未载入的内存状态覆盖其他历史。
         """
-        with self._rss_lk:
-            if len(self._rss_seen) > self._rss_seen_max:
-                self._rss_seen = dict.fromkeys(list(self._rss_seen)[-self._rss_seen_max:])
-            if len(self._rss_washed) > self._rss_washed_max:
-                self._rss_washed = dict(list(self._rss_washed.items())[-self._rss_washed_max:])
-            seen_snapshot = list(self._rss_seen)
-            washed_snapshot = dict(self._rss_washed)
-        self.save_data("rss_seen", seen_snapshot)
-        self.save_data("rss_washed", washed_snapshot)
+        while True:
+            with self._rss_lk:
+                state = self._make_rss_state()
+                version = state.version
+                snapshots = state.snapshot()
+            seen_snapshot, washed_snapshot, fail_snapshot = snapshots
+            if save_seen:
+                self.save_data("rss_seen", seen_snapshot)
+                self.save_data("rss_fail_count", fail_snapshot)
+            if save_washed:
+                self.save_data("rss_washed", washed_snapshot)
+            with self._rss_lk:
+                current = self._make_rss_state()
+                if current is state and current.version == version:
+                    break
 
-    def _rss_proc(self, url: str):
+    def _rss_proc_impl(self, url: str):
         """普通模式（未开启洗版）：不做 TMDB 识别，直接添加种子到下载器。
         去重由 _rss_seen（enclosure 有序集合，持久化）保证，避免重复添加同一个种子。"""
         stop_event = self._stop_event
@@ -4371,65 +3838,24 @@ class SpaceCleaner(_PluginBase):
             return
         url_new = 0
         url_filtered = 0
-        for item in items:
-            if stop_event.is_set():
-                break
-            t = item.get("title", "")
-            e = item.get("enclosure", "") or item.get("link", "")
-            if not t or not e:
-                continue
-            with self._rss_lk:
-                if e in self._rss_seen:
-                    continue
-                self._rss_seen[e] = None
+        deferred = set()
+        for item, title, key in self._rss_entries(items, stop_event):
             url_new += 1
-            if self._rss_inc and not re.search(self._rss_inc, t, re.IGNORECASE):
+            if not self._rss_matches(item, title):
                 continue
-            if self._rss_exc and re.search(self._rss_exc, t, re.IGNORECASE):
-                continue
-            if self._rss_sz:
-                sz = item.get("size", 0) or 0
-                if sz > 0:
-                    lo, hi = 0, float("inf")
-                    p = self._rss_sz.split("-")
-                    try:
-                        if len(p) >= 1 and p[0]:
-                            lo = float(p[0])
-                        if len(p) >= 2 and p[1]:
-                            hi = float(p[1])
-                    except ValueError:
-                        pass
-                    gb = sz / (1024 ** 3)
-                    if gb < lo or gb > hi:
-                        continue
             url_filtered += 1
             # 未开启洗版：跳过 TMDB 识别，仅本地解析标题用于通知的类别/质量（不调用 TMDB）
-            meta = MetaInfo(title=t)
+            meta = MetaInfo(title=title)
             if stop_event.is_set():
-                with self._rss_lk:
-                    self._rss_seen.pop(e, None)
+                deferred.add(key)
                 break
-            if self._rss_add_direct(item):
-                self._rss_log("下载", t)
-                self._rss_fail_clear(e)
-                if self._rss_ntf:
-                    self.post_message(title="SC-RSS 已添加下载",
-                                      text=self._rss_notify_text(item, meta))
-            else:
-                if stop_event.is_set():
-                    with self._rss_lk:
-                        self._rss_seen.pop(e, None)
-                    break
-                # 添加失败不算已处理，撤销去重标记让下一轮重试（有次数上限）
-                retry = self._rss_fail_note(e)
-                if retry:
-                    with self._rss_lk:
-                        self._rss_seen.pop(e, None)
-                self._rss_log("下载失败", t, "添加下载器失败"
-                              + ("，下一轮重试" if retry
-                                 else f"，已连续失败 {self._rss_fail_max} 次，不再重试"))
-                if self._rss_ntf:
-                    self.post_message(title="SC-RSS 添加失败", text=f"名称: {t}")
+            allowed = self._rss_rule_pass(item)
+            if allowed is None or stop_event.is_set():
+                deferred.add(key)
+                continue
+            if allowed and not self._rss_submit(item, key, meta, stop_event):
+                break
+        self._rss_finalize(deferred)
         logger.info(f"SC-RSS [{url}] 获取到 {url_new} 个新报文，过滤后剩余 {url_filtered} 个")
         self._rss_save_dedup()
 
@@ -4437,34 +3863,25 @@ class SpaceCleaner(_PluginBase):
         """检查 RSS 资源对应媒体是否已达到洗版跳过条件。"""
         if not m.tmdb_id:
             return {"s": False, "r": "no tmdb"}
-        # 电影：查 {tmdbid}:M 播放记录
-        if getattr(m, "type", None) != MediaType.TV and season is None and episode is None:
-            k = f"{m.tmdb_id}:M"
-            with self._pb_lock:
-                for r in self._pb:
-                    if r.get("k") == k:
-                        p = r.get("p", 0) or 0
-                        return {"s": p >= self._rss_th, "r": f"{'≥' if p>=self._rss_th else '<'}{self._rss_th}%({p:.1f}%)"}
-            return {"s": False, "r": "无记录(触发洗版)"}
-        # 电视剧：优先用传入的季/集（MP 剧集解析结果），fallback 到 MediaInfo/MetaInfo
-        s = season if season is not None else (m.season or meta.begin_season)
-        e = episode if episode is not None else meta.begin_episode
-        if not e:
-            return {"s": False, "r": "no ep"}
-        if not s:
-            s = 1
-        k = f"{m.tmdb_id}:S{int(s):02d}E{int(e):02d}"
+        movie = getattr(m, "type", None) != MediaType.TV and season is None and episode is None
+        if movie:
+            key = PlaybackKey.movie(m.tmdb_id)
+        else:
+            # 电视剧优先使用 MP 剧集解析结果，缺失时回退 MediaInfo/MetaInfo。
+            s = season if season is not None else (m.season or meta.begin_season)
+            e = episode if episode is not None else meta.begin_episode
+            if not e:
+                return {"s": False, "r": "no ep"}
+            key = PlaybackKey.tv_episode(m.tmdb_id, s or 1, e)
         with self._pb_lock:
-            for r in self._pb:
-                if r.get("k") == k:
-                    p = r.get("p", 0) or 0
-                    if self._rss_wash_mode:
-                        # 洗版模式：进度 >= 阈值视为已看完（跳过），低于阈值触发洗版
-                        return {"s": p >= self._rss_th, "r": f"{'≥' if p>=self._rss_th else '<'}{self._rss_th}%({p:.1f}%)"}
-                    else:
-                        # 非洗版模式：不跳过
-                        return {"s": False, "r": f"{p:.1f}%(洗版关闭)"}
-            return {"s": False, "r": "无记录(触发洗版)"}
+            matches = [r for r in self._pb if PlaybackKey.parse(r.get("k")) == key]
+            if not matches:
+                return {"s": False, "r": "无记录(触发洗版)"}
+            p = max(playback_progress(r.get("p")) for r in matches)
+            if not movie and not self._rss_wash_mode:
+                return {"s": False, "r": f"{p:.1f}%(洗版关闭)"}
+            skip = p >= self._rss_th
+            return {"s": skip, "r": f"{'≥' if skip else '<'}{self._rss_th}%({p:.1f}%)"}
 
     def _rss_latest_watched_ep(self, tmdb_id, season) -> Optional[int]:
         """洗版模式：查找某剧某季在播放缓存中“已有播放记录”的最大集号。
@@ -4476,20 +3893,16 @@ class SpaceCleaner(_PluginBase):
         返回最大已观看集号；无任何记录返回 None。"""
         if not tmdb_id or season is None:
             return None
-        prefix = f"{tmdb_id}:S{int(season):02d}E"
-        latest = None
         with self._pb_lock:
-            for r in self._pb:
-                k = r.get("k") or ""
-                if not k.startswith(prefix):
-                    continue
-                try:
-                    ep = int(k[len(prefix):])
-                except (ValueError, TypeError):
-                    continue
-                if latest is None or ep > latest:
-                    latest = ep
-        return latest
+            return max((key.episode for key in self._rss_tv_keys(tmdb_id)
+                        if key.season == int(season)), default=None)
+
+    def _rss_tv_keys(self, tmdb_id):
+        """调用方在持有播放缓存锁期间遍历。"""
+        for record in self._pb:
+            key = PlaybackKey.parse(record.get("k"))
+            if key and key.kind == PlaybackKind.TV and key.tmdb_id == int(tmdb_id):
+                yield key
 
     def _rss_ep_gap_hit(self, media, season: Optional[int], episode: Optional[int]):
         """集号跨度保护判定。
@@ -4524,13 +3937,8 @@ class SpaceCleaner(_PluginBase):
         """获取指定电视剧在播放缓存中已有记录的季号列表。"""
         if not tmdb_id:
             return []
-        seasons = set()
-        pattern = re.compile(rf"^{re.escape(str(tmdb_id))}:S(\d+)E")
         with self._pb_lock:
-            for record in self._pb:
-                match = pattern.match(str(record.get("k") or ""))
-                if match:
-                    seasons.add(int(match.group(1)))
+            seasons = {key.season for key in self._rss_tv_keys(tmdb_id)}
         return sorted(seasons)
 
     @staticmethod
@@ -4546,89 +3954,71 @@ class SpaceCleaner(_PluginBase):
     @classmethod
     def _api_recognize_cache_key(cls, meta: MetaInfo) -> str:
         """根据解析名称生成标题级独立缓存键，忽略媒体类型、季号和集号差异。"""
-        name = str(getattr(meta, "name", "") or "").strip()
-        # 仅按媒体标题缓存，使同一媒体不同集、类型推断差异和候选来源共享记录。
-        return cls._api_recognize_cache_key_from_name(name)
+        return cls._api_recognize_cache_key_from_name(getattr(meta, "name", ""))
 
     @classmethod
     def _normalize_api_cache_key(cls, key: str, name: str = "") -> str:
         """将旧版带媒体类型、季集字段的缓存键迁移为标题级缓存键。"""
-        raw_key = str(key or "").strip()
-        parts = raw_key.split("|")
+        parts = str(key or "").strip().split("|")
         # 旧键格式为“媒体类型|名称|年份|季号|TMDBID”，仅保留名称，忽略其余字段。
         raw_name = str(name or "").strip() or (parts[1] if len(parts) > 1 else parts[0])
         return cls._api_recognize_cache_key_from_name(raw_name)
 
     def _load_api_recognize_cache(self) -> List[dict]:
-        """加载独立负缓存，最多保留 _api_recognize_cache_max 条媒体标题记录。"""
-        raw = self.get_data("api_recognize_cache") or []
-        if not isinstance(raw, list):
-            return []
-        cache = []
-        seen = set()
-        for item in raw:
-            if not isinstance(item, dict) or not item.get("negative"):
-                continue
-            old_key = str(item.get("key") or "").strip()
-            if not old_key:
-                continue
-            name = str(item.get("name") or "").strip()
-            key = self._normalize_api_cache_key(old_key, name=name)
-            if key in seen:
-                continue
-            seen.add(key)
-            cache.append({"key": key, "name": name, "negative": True})
-        cache = cache[-self._api_recognize_cache_max:]
-        # 清除旧版本保存的独立正缓存，避免无效数据继续占用缓存空间。
-        if cache != raw:
-            self.save_data("api_recognize_cache", cache)
-        return cache
+        return self._load_title_cache("api_recognize_cache", self._api_recognize_cache_max, negative=True)
 
     def _load_api_recognize_success_cache(self) -> List[dict]:
-        """加载识别成功独立正缓存，最多保留 100 条媒体标题识别结果。"""
-        raw = self.get_data("api_recognize_success_cache") or []
+        return self._load_title_cache("api_recognize_success_cache", self._api_recognize_success_cache_max)
+
+    def _load_title_cache(self, storage: str, limit: int, *, negative: bool = False) -> List[dict]:
+        """按标题保留首次出现的记录，只迁移负缓存的旧键并清除其中混入的正缓存。"""
+        raw = self.get_data(storage) or []
         if not isinstance(raw, list):
             return []
-        cache = []
-        seen = set()
+        entries = {}
+        required = "negative" if negative else "tmdb_id"
         for item in raw:
-            if not isinstance(item, dict) or not item.get("tmdb_id"):
+            if not isinstance(item, dict) or not item.get(required):
                 continue
             key = str(item.get("key") or "").strip()
-            if not key or key in seen:
+            if not key:
                 continue
-            seen.add(key)
-            cache.append({
-                "key": key,
-                "name": str(item.get("name") or "").strip(),
-                "media_type": item.get("media_type"),
-                "title": str(item.get("title") or "").strip(),
-                "year": str(item.get("year") or "").strip() or None,
-                "tmdb_id": int(item.get("tmdb_id")),
-            })
-        cache = cache[-self._api_recognize_success_cache_max:]
+            name = str(item.get("name") or "").strip()
+            if negative:
+                key = self._normalize_api_cache_key(key, name)
+                entries.setdefault(key, {"key": key, "name": name, "negative": True})
+            elif key not in entries:
+                entries[key] = self._success_entry(key, name, item.get("media_type"), item.get("title"),
+                                                   item.get("year"), item["tmdb_id"])
+        cache = list(entries.values())[-limit:]
         if cache != raw:
-            self.save_data("api_recognize_success_cache", cache)
+            self.save_data(storage, cache)
         return cache
 
     @staticmethod
-    def _normalize_media_name(name: str) -> str:
-        """规范化媒体名称用于一致性比对：只保留字母、数字和汉字。"""
-        return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", str(name or "").strip().casefold())
+    def _success_entry(key, name, media_type, title, year, tmdb_id) -> dict:
+        return {"key": key, "name": str(name or "").strip(), "media_type": media_type,
+                "title": str(title or "").strip(), "year": str(year or "").strip() or None,
+                "tmdb_id": int(tmdb_id)}
+
+    def _store_title_entry(self, storage: str, entry: dict, limit: int) -> int:
+        """同键移到末尾，锁内替换列表，锁外持久化独立快照。"""
+        attr = "_" + storage
+        with self._api_recognize_cache_lock:
+            cache = [item for item in getattr(self, attr) if item.get("key") != entry["key"]]
+            cache.append(entry)
+            snapshot = cache[-limit:]
+            setattr(self, attr, list(snapshot))
+        self.save_data(storage, snapshot)
+        return len(snapshot)
 
     @classmethod
     def _media_name_candidates(cls, media: Any) -> List[str]:
         """收集 TMDB 结果里可用于比对的全部名称（标题、原名、别名）。"""
-        names: List[str] = []
-        for attr in ("title", "en_title", "original_title", "hk_title", "tw_title",
-                     "sg_title", "original_name"):
-            value = getattr(media, attr, None)
-            if value:
-                names.append(str(value))
-        for value in (getattr(media, "names", None) or []):
-            if value:
-                names.append(str(value))
-        return names
+        attrs = ("title", "en_title", "original_title", "hk_title", "tw_title", "sg_title", "original_name")
+        names = [getattr(media, attr, None) for attr in attrs]
+        names.extend(getattr(media, "names", None) or [])
+        return [str(value) for value in names if value]
 
     @classmethod
     def _media_name_matches(cls, parsed_name: str, media: Any) -> bool:
@@ -4637,18 +4027,13 @@ class SpaceCleaner(_PluginBase):
         智能助手兜底时 LLM 可能给出与资源无关的 TMDB ID（实测把「青之箱」判成
         「华氏风云」258780），一旦写入识别成功缓存，该标题后续所有报文都会持续
         命中错误媒体。这里用「解析名称必须与 TMDB 标题/原名/别名之一互相包含」
-        做兜底校验：无解析名称时不做限制，避免影响正常识别。
+        做兜底校验。与缓存键共用 Unicode 规范化，保留假名等文字，名称为空时拒绝。
         """
-        target = cls._normalize_media_name(parsed_name)
+        target = cls._normalize_api_media_name(parsed_name)
         if not target:
-            return True
-        for candidate in cls._media_name_candidates(media):
-            normalized = cls._normalize_media_name(candidate)
-            if not normalized:
-                continue
-            if target in normalized or normalized in target:
-                return True
-        return False
+            return False
+        names = map(cls._normalize_api_media_name, cls._media_name_candidates(media))
+        return any(target in name or name in target for name in names if name)
 
     def _save_api_success_cache(self, key: str, name: str, media: MediaInfo) -> None:
         """保存一次识别成功结果到独立正缓存，超过 100 条时覆盖最早记录。
@@ -4662,37 +4047,37 @@ class SpaceCleaner(_PluginBase):
             logger.warning(f"SC-RSS 拒绝写入识别成功缓存（名称不一致）: {name} -> "
                            f"TMDB={media.tmdb_id} 《{media.title}》")
             return
-        entry = {
-            "key": key,
-            "name": str(name or "").strip(),
-            "media_type": media.type.value if hasattr(media.type, "value") else str(media.type or ""),
-            "title": str(media.title or "").strip(),
-            "year": str(media.year or "").strip() or None,
-            "tmdb_id": int(media.tmdb_id),
-        }
-        with self._api_recognize_cache_lock:
-            self._api_recognize_success_cache = [
-                item for item in self._api_recognize_success_cache
-                if item.get("key") != key
-            ]
-            self._api_recognize_success_cache.append(entry)
-            # 超出上限时丢弃最早的缓存（列表头部为最早写入的记录）。
-            self._api_recognize_success_cache = self._api_recognize_success_cache[-self._api_recognize_success_cache_max:]
-            snapshot = list(self._api_recognize_success_cache)
-        self.save_data("api_recognize_success_cache", snapshot)
-        logger.info(f"SC-RSS 写入识别成功独立缓存（{len(snapshot)}/{self._api_recognize_success_cache_max}）: "
+        media_type = media.type.value if hasattr(media.type, "value") else str(media.type or "")
+        entry = self._success_entry(key, name, media_type, media.title, media.year, media.tmdb_id)
+        count = self._store_title_entry("api_recognize_success_cache", entry, self._api_recognize_success_cache_max)
+        logger.info(f"SC-RSS 写入识别成功独立缓存（{count}/{self._api_recognize_success_cache_max}）: "
                     f"{name} -> TMDB={media.tmdb_id} 《{media.title}》")
+
+    @staticmethod
+    def _cached_media(meta, entry: dict, *, local_type: MediaType | None = None) -> MediaInfo:
+        """独立缓存与宿主缓存使用相同的 TMDB 身份，类型缺失时各自指定回退值。"""
+        local = local_type is not None
+        media_type = (entry.get("type") or local_type) if local else entry.get("media_type")
+        if local or isinstance(media_type, str):
+            try:
+                media_type = MediaType(media_type)
+            except (TypeError, ValueError):
+                media_type = local_type or MediaType.UNKNOWN
+        year = str(entry.get("year") or "") if local else entry.get("year")
+        tmdb_id = int(entry["id" if local else "tmdb_id"])
+        media = MediaInfo(media_source=MediaSource.TMDB, media_id=str(tmdb_id), tmdb_id=tmdb_id,
+                          type=media_type or MediaType.UNKNOWN, title=entry.get("title") or getattr(meta, "name", ""),
+                          year=year or None, season=getattr(meta, "begin_season", None))
+        media.recognize_cache_hit = True
+        return media
 
     def _get_api_success_cache_media(self, cache_key: str, meta: MetaInfo) -> Optional[MediaInfo]:
         """命中识别成功独立缓存时直接重建媒体信息，不调用 TMDB API。"""
         if not cache_key:
             return None
-        entry = None
         with self._api_recognize_cache_lock:
-            for item in reversed(self._api_recognize_success_cache):
-                if item.get("key") == cache_key:
-                    entry = item
-                    break
+            entry = next((item for item in reversed(self._api_recognize_success_cache)
+                          if item.get("key") == cache_key), None)
         if not entry or not entry.get("tmdb_id"):
             return None
         # 同名不同年份（如 Alien 1979 / 2017）不能共用缓存，年份冲突时视为未命中
@@ -4701,23 +4086,7 @@ class SpaceCleaner(_PluginBase):
         if meta_year and entry_year and meta_year != entry_year:
             return None
         try:
-            media_type = entry.get("media_type")
-            if isinstance(media_type, str):
-                try:
-                    media_type = MediaType(media_type)
-                except (TypeError, ValueError):
-                    media_type = MediaType.UNKNOWN
-            media = MediaInfo(
-                media_source=MediaSource.TMDB,
-                media_id=str(int(entry.get("tmdb_id"))),
-                type=media_type or MediaType.UNKNOWN,
-                title=entry.get("title") or getattr(meta, "name", ""),
-                year=entry.get("year") or None,
-                season=getattr(meta, "begin_season", None),
-                tmdb_id=int(entry.get("tmdb_id")),
-            )
-            media.recognize_cache_hit = True
-            return media
+            return self._cached_media(meta, entry)
         except (TypeError, ValueError):
             return None
 
@@ -4728,33 +4097,13 @@ class SpaceCleaner(_PluginBase):
         try:
             from app.modules.themoviedb.cache import TmdbCache
 
-            candidates = []
-            if original_type in (MediaType.TV, MediaType.MOVIE, MediaType.UNKNOWN):
-                candidates.append(original_type)
-            candidates.extend(mt for mt in (MediaType.TV, MediaType.MOVIE, MediaType.UNKNOWN) if mt not in candidates)
+            candidates = (MediaType.TV, MediaType.MOVIE, MediaType.UNKNOWN)
             cache = TmdbCache()
-            for media_type in candidates:
+            for media_type in sorted(candidates, key=lambda mt: mt != original_type):
                 meta.type = media_type
                 cached = cache.get(meta)
-                if not isinstance(cached, dict) or not cached.get("id"):
-                    continue
-                cached_type = cached.get("type") or media_type
-                if not isinstance(cached_type, MediaType):
-                    try:
-                        cached_type = MediaType(cached_type)
-                    except (TypeError, ValueError):
-                        cached_type = media_type
-                media = MediaInfo(
-                    media_source=MediaSource.TMDB,
-                    media_id=str(int(cached.get("id"))),
-                    type=cached_type,
-                    title=cached.get("title") or getattr(meta, "name", ""),
-                    year=str(cached.get("year") or "") or None,
-                    season=getattr(meta, "begin_season", None),
-                    tmdb_id=int(cached.get("id")),
-                )
-                media.recognize_cache_hit = True
-                return media
+                if isinstance(cached, dict) and cached.get("id"):
+                    return SpaceCleaner._cached_media(meta, cached, local_type=media_type)
         except Exception as exc:
             logger.warning(f"SC-RSS 读取 MoviePilot 本地识别缓存失败: {exc}")
         finally:
@@ -4821,21 +4170,9 @@ class SpaceCleaner(_PluginBase):
         """保存一次 TMDB 官方 API 识别失败结果，负缓存上限 _api_recognize_cache_max 条。"""
         if not key:
             return
-        entry = {
-            "key": key,
-            "name": str(name or "").strip(),
-            "negative": True,
-        }
-        with self._api_recognize_cache_lock:
-            self._api_recognize_cache = [
-                item for item in self._api_recognize_cache
-                if item.get("key") != key
-            ]
-            self._api_recognize_cache.append(entry)
-            self._api_recognize_cache = self._api_recognize_cache[-self._api_recognize_cache_max:]
-            snapshot = list(self._api_recognize_cache)
-        self.save_data("api_recognize_cache", snapshot)
-        logger.info(f"SC-RSS 写入 TMDB API 失败独立缓存（{len(snapshot)}/{self._api_recognize_cache_max}）: {name}")
+        entry = {"key": key, "name": str(name or "").strip(), "negative": True}
+        count = self._store_title_entry("api_recognize_cache", entry, self._api_recognize_cache_max)
+        logger.info(f"SC-RSS 写入 TMDB API 失败独立缓存（{count}/{self._api_recognize_cache_max}）: {name}")
 
     # ==================== AniBT 源解析与识别（优先） ====================
 
@@ -4855,8 +4192,6 @@ class SpaceCleaner(_PluginBase):
     def _is_anibt_url(cls, url: str) -> bool:
         """判断 RSS 链接是否属于 AniBT（用于自动分栏与 AniBT 专用识别）。"""
         raw = (url or "").strip()
-        if not raw:
-            return False
         try:
             host = (urlsplit(raw).hostname or "").lower()
         except Exception:
@@ -4879,22 +4214,15 @@ class SpaceCleaner(_PluginBase):
         except Exception:
             return params
 
-        def _first(*names: str) -> str:
-            for name in names:
-                values = pairs.get(name) or []
-                if values and str(values[0]).strip():
-                    return str(values[0]).strip()
-            return ""
-
-        bgm = _first("bgmId", "bangumiId")
-        if bgm.isdigit():
-            params["bgmId"] = int(bgm)
-        ep = _first("episode")
-        if ep.isdigit():
-            params["episode"] = int(ep)
-        group = _first("groupSlug", "subgroupSlug", "subgroupid")
-        if group:
-            params["groupSlug"] = group
+        aliases = {"bgmId": ("bgmId", "bangumiId"), "episode": ("episode",),
+                   "groupSlug": ("groupSlug", "subgroupSlug", "subgroupid")}
+        for key, names in aliases.items():
+            values = (pairs[name][0].strip() for name in names if pairs.get(name))
+            value = next(filter(None, values), "")
+            if key == "groupSlug" and value:
+                params[key] = value
+            elif value.isdigit():
+                params[key] = int(value)
         return params
 
     def _rss_split_urls(self) -> bool:
@@ -4915,14 +4243,9 @@ class SpaceCleaner(_PluginBase):
 
     def _rss_sources(self) -> List[Tuple[str, bool]]:
         """返回 [(RSS 链接, 是否 AniBT 源)]，AniBT 源排在最前（识别优先、先下先洗版）。"""
-        sources: List[Tuple[str, bool]] = []
-        for raw, field_is_anibt in ((self._rss_urls_anibt, True), (self._rss_urls, False)):
-            for line in (raw or "").split("\n"):
-                url = line.strip()
-                if not url:
-                    continue
-                sources.append((url, True if field_is_anibt or self._is_anibt_url(url) else False))
-        return sources
+        return [(url, field_is_anibt or self._is_anibt_url(url))
+                for raw, field_is_anibt in ((self._rss_urls_anibt, True), (self._rss_urls, False))
+                for line in (raw or "").split("\n") if (url := line.strip())]
 
     # ---------- 映射缓存 ----------
 
@@ -4987,15 +4310,9 @@ class SpaceCleaner(_PluginBase):
     def _pack_from_anibt_anime(anime: dict) -> dict:
         """把 AniBT 的番剧对象整理成识别用的番剧包（bgmId/标题/季年份/首播日）。"""
         localized = anime.get("title") if isinstance(anime.get("title"), dict) else {}
-        titles: List[str] = []
-        for key in ("chinese", "primary", "chineseTraditional", "japanese", "native",
-                    "english", "romaji"):
-            text = localized.get(key)
-            if isinstance(text, str) and text.strip() and text.strip() not in titles:
-                titles.append(text.strip())
-        romaji = anime.get("titleRomaji")
-        if isinstance(romaji, str) and romaji.strip() and romaji.strip() not in titles:
-            titles.append(romaji.strip())
+        keys = ("chinese", "primary", "chineseTraditional", "japanese", "native", "english", "romaji")
+        names = [localized.get(key) for key in keys] + [anime.get("titleRomaji")]
+        titles = list(dict.fromkeys(text.strip() for text in names if isinstance(text, str) and text.strip()))
         # 首播日在不同接口里的形态不同：torrent-match 是嵌套 premiere{date,precision}，
         # seasons/anime 是扁平的 premiereDate/premierePrecision，两种都要兼容。
         premiere = anime.get("premiere") if isinstance(anime.get("premiere"), dict) else {}
@@ -5037,14 +4354,8 @@ class SpaceCleaner(_PluginBase):
         if not isinstance(resp, dict):
             return None
         data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
-        anime = None
-        for week in (data.get("byWeekday") or []):
-            for item in (week.get("animes") or []):
-                if str(item.get("bgmId")) == str(bgm_id):
-                    anime = item
-                    break
-            if anime:
-                break
+        anime = next((item for week in data.get("byWeekday") or [] for item in week.get("animes") or []
+                      if str(item.get("bgmId")) == str(bgm_id)), None)
         if anime is None:
             self._rss_log("AniBT 番剧未收录", str(bgm_id), "该 bgmId 没有可用的番剧信息")
             return None
@@ -5081,9 +4392,7 @@ class SpaceCleaner(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 外部站点异常不能中断整轮刷新
             self._rss_log("AniBT 匹配异常", rt, str(exc))
             return None
-        if not isinstance(resp, dict):
-            return None
-        decision = resp.get("decision")
+        decision = resp.get("decision") if isinstance(resp, dict) else None
         if not isinstance(decision, dict):
             return None
         # AniBT 的 manual 表示仍需人工确认，不能自动取首个候选。
@@ -5142,35 +4451,27 @@ class SpaceCleaner(_PluginBase):
         """
         desc = str(item.get("description") or "")
         hint: Dict[str, Any] = {}
-        if not desc:
-            return hint
         match = cls._ANIBT_DESC_RE.search(desc)
         if match:
             titles = [t.strip() for t in re.split(r"\s*/\s*", match.group("titles") or "") if t.strip()]
             if titles:
                 hint["titles"] = titles
-            ep_text = (match.group("ep") or "").strip()
-            if ep_text:
-                ep_match = re.match(r"^(\d{1,4})", ep_text)
-                if ep_match:
-                    hint["episode"] = int(ep_match.group(1))
+            ep_match = re.match(r"^(\d{1,4})", (match.group("ep") or "").strip())
+            if ep_match:
+                hint["episode"] = int(ep_match.group(1))
         tmdb_match = re.search(r"themoviedb\.org/(tv|movie)/(\d+)", desc, re.IGNORECASE)
         if tmdb_match:
-            hint["media_type"] = "tv" if tmdb_match.group(1).lower() == "tv" else "movie"
+            hint["media_type"] = tmdb_match.group(1).lower()
             hint["tmdb_id"] = int(tmdb_match.group(2))
         return hint
 
     @classmethod
     def _strip_season_suffix(cls, name: str) -> str:
         """去掉番剧标题里的季次标记与年份后缀，便于 TMDB 按标题识别剧集主条目。"""
-        text = str(name or "").strip()
-        if not text:
-            return ""
-        previous = None
-        while text and text != previous:
-            previous = text
-            text = cls._ANIBT_SEASON_SUFFIX.sub("", text).strip()
-        return text or str(name or "").strip()
+        original = text = str(name or "").strip()
+        while (base := cls._ANIBT_SEASON_SUFFIX.sub("", text).strip()) != text:
+            text = base
+        return text or original
 
     def _rss_tmdb_api(self):
         """取正在运行的 TMDB 模块内部 API（用于查季/集清单）。"""
@@ -5219,12 +4520,7 @@ class SpaceCleaner(_PluginBase):
                 self._rss_log("AniBT识别异常", probe_title, f"按 TMDB ID 查询失败: {exc}")
             # 明确身份查询失败时交回通用识别，不能改用另一部同名作品覆盖这个映射。
             return None
-        cands: List[str] = []
-        for name in titles:
-            base = self._strip_season_suffix(name)
-            if base and base not in cands:
-                cands.append(base)
-        for base in cands:
+        for base in dict.fromkeys(filter(None, map(self._strip_season_suffix, titles))):
             try:
                 probe = MetaInfo(title=base)
                 probe.type = MediaType.TV
@@ -5264,39 +4560,10 @@ class SpaceCleaner(_PluginBase):
             cache_times.pop(oldest, None)
 
     def _rss_tmdb_show_seasons(self, tmdb_id: int) -> List[dict]:
-        """取 TMDB 剧集季清单；成功结果限时缓存，异常或模块不可用不缓存。"""
-        key = str(int(tmdb_id))
-        cached = self._rss_tmdb_cached_list(self._rss_tmdb_seasons, self._rss_tmdb_seasons_at, key)
-        if cached is not None:
-            return cached
-        seasons: List[dict] = []
-        tmdb = self._rss_tmdb_api()
-        if not tmdb:
-            return []
-        try:
-            info = tmdb.get_info(MediaType.TV, int(tmdb_id))
-        except Exception as exc:
-            self._rss_log("TMDB 季清单异常", key, str(exc))
-            return []
-        if not isinstance(info, dict) or not isinstance(info.get("seasons"), list):
-            return []
-        for item in info["seasons"]:
-            if not isinstance(item, dict):
-                continue
-            try:
-                number = int(item.get("season_number"))
-            except (TypeError, ValueError):
-                continue
-            seasons.append({"season": number,
-                            "air_date": str(item.get("air_date") or "")[:10],
-                            "episodes": item.get("episode_count") or 0})
-        self._rss_tmdb_store_list(self._rss_tmdb_seasons, self._rss_tmdb_seasons_at,
-                                  key, seasons, self._ANIBT_TMDB_SEASON_MAX)
-        self._save_anibt_cache()
-        return seasons
+        return self._rss_tmdb_list(int(tmdb_id)) or []
 
-    def _rss_tmdb_season_exists(self, tmdb_id: int, season: int) -> bool:
-        """TMDB 是否真的存在某一季。
+    def _rss_tmdb_season_exists(self, tmdb_id: int, season: int) -> bool | None:
+        """TMDB 是否真的存在某一季。无法确认时返回 None，让本轮报文延后。
 
         用于区分「新一季开播」与「分季策略不同」：只有当 TMDB 剧集确实有该季时，
         才允许报文季号大于播放缓存季的资源继续下载；否则沿用跳过逻辑，
@@ -5305,42 +4572,81 @@ class SpaceCleaner(_PluginBase):
         if not tmdb_id or season is None:
             return False
         try:
-            seasons = self._rss_tmdb_show_seasons(int(tmdb_id))
-        except Exception:
-            return False
-        return any(int(item.get("season") or 0) == int(season) for item in seasons)
+            seasons = self._rss_tmdb_list(int(tmdb_id))
+            if seasons is None:
+                return None
+            return any(int(item["season"]) == int(season) for item in seasons)
+        except Exception as exc:
+            self._rss_log("TMDB 季清单异常", str(tmdb_id), str(exc))
+            return None
 
     def _rss_tmdb_season_episodes(self, tmdb_id: int, season: int) -> List[dict]:
-        """取 TMDB 季内集清单；成功结果限时缓存，异常或模块不可用不缓存。"""
-        key = f"{int(tmdb_id)}:{int(season)}"
-        cached = self._rss_tmdb_cached_list(self._rss_tmdb_episodes, self._rss_tmdb_episodes_at, key)
+        return self._rss_tmdb_list(int(tmdb_id), int(season)) or []
+
+    def _rss_tmdb_list(self, tmdb_id: int, season: Optional[int] = None) -> list[dict] | None:
+        """仅缓存有效清单（含空清单）。模块缺失、请求失败或无效响应返回 None。"""
+        if season is None:
+            cache, times, limit = self._rss_tmdb_seasons, self._rss_tmdb_seasons_at, self._ANIBT_TMDB_SEASON_MAX
+            key, field, label = str(tmdb_id), "season", "季"
+        else:
+            cache, times, limit = self._rss_tmdb_episodes, self._rss_tmdb_episodes_at, self._ANIBT_TMDB_EP_MAX
+            key, field, label = f"{tmdb_id}:{season}", "episode", "季集"
+        cached = self._rss_tmdb_cached_list(cache, times, key)
         if cached is not None:
             return cached
-        episodes: List[dict] = []
         tmdb = self._rss_tmdb_api()
         if not tmdb:
-            return []
+            return None
         try:
-            detail = tmdb.get_tv_season_detail(int(tmdb_id), int(season))
+            info = (tmdb.get_info(MediaType.TV, tmdb_id) if season is None
+                    else tmdb.get_tv_season_detail(tmdb_id, season))
         except Exception as exc:
-            self._rss_log("TMDB 季集清单异常", key, str(exc))
-            return []
-        if not isinstance(detail, dict) or not isinstance(detail.get("episodes"), list):
-            return []
-        for ep in detail["episodes"]:
-            if not isinstance(ep, dict):
+            self._rss_log(f"TMDB {label}清单异常", key, str(exc))
+            return None
+        rows = info.get(field + "s") if isinstance(info, dict) else None
+        if not isinstance(rows, list):
+            return None
+        result = []
+        for row in rows:
+            if not isinstance(row, dict):
                 continue
             try:
-                number = int(ep.get("episode_number"))
+                number = int(row.get(field + "_number"))
             except (TypeError, ValueError):
                 continue
-            air_date = str(ep.get("air_date") or "")[:10]
-            if air_date:
-                episodes.append({"episode": number, "air_date": air_date})
-        self._rss_tmdb_store_list(self._rss_tmdb_episodes, self._rss_tmdb_episodes_at,
-                                  key, episodes, self._ANIBT_TMDB_EP_MAX)
+            air_date = str(row.get("air_date") or "")[:10]
+            if season is None:
+                result.append({"season": number, "air_date": air_date, "episodes": row.get("episode_count") or 0})
+            elif air_date:
+                result.append({"episode": number, "air_date": air_date})
+        # 季清单缺行时无法得出「不存在该季」的结论，不能把残缺清单缓存六小时。
+        if season is None and len(result) != len(rows):
+            return None
+        self._rss_tmdb_store_list(cache, times, key, result, limit)
         self._save_anibt_cache()
-        return episodes
+        return result
+
+    def _rss_nearest_episode(self, tmdb_id, seasons, date, *, published=False, hint_ep=None):
+        """首播锚点按绝对日差排序。按发布日期兜底时优先已播集，最多允许提前三天。"""
+        tolerance = self._ANIBT_EP_TOLERANCE_DAYS
+        earliest = -3 if published else -tolerance
+        best = None
+        for info in seasons:
+            season = int(info["season"])
+            for ep in self._rss_tmdb_season_episodes(tmdb_id, season):
+                air = ep.get("air_date") or ""
+                try:
+                    delta = (date - datetime.strptime(air, "%Y-%m-%d")).days
+                except ValueError:
+                    continue
+                if not earliest <= delta <= tolerance:
+                    continue
+                if published and hint_ep is not None and int(ep["episode"]) < hint_ep:
+                    continue
+                rank = (published and delta < 0, abs(delta))
+                if best is None or rank < best[0]:
+                    best = rank, season, int(ep["episode"]), air
+        return best[1:] if best else None
 
     def _rss_match_premiere(self, tmdb_id: int, main: List[dict], premiere: str,
                             hint_ep: Optional[int]
@@ -5365,25 +4671,10 @@ class SpaceCleaner(_PluginBase):
             # 这里放宽为「季首播不晚于本番剧首播」的季，按最近首播优先，最多探测 3 个季。
             earlier = [s for s in main if str(s.get("air_date") or "9999-99-99") <= premiere]
             cands = sorted(earlier, key=lambda item: item.get("air_date") or "", reverse=True)[:3]
-        if not cands:
-            return None
-        best: Optional[Tuple[int, int, str, int]] = None
-        for season_info in cands[:4]:
-            for ep in self._rss_tmdb_season_episodes(tmdb_id, int(season_info["season"])):
-                air_date = ep.get("air_date") or ""
-                if not air_date:
-                    continue
-                try:
-                    delta = abs((datetime.strptime(air_date, "%Y-%m-%d") - pdate).days)
-                except ValueError:
-                    continue
-                if delta > self._ANIBT_EP_TOLERANCE_DAYS:
-                    continue
-                if best is None or delta < best[3]:
-                    best = (int(season_info["season"]), int(ep["episode"]), air_date, delta)
+        best = self._rss_nearest_episode(tmdb_id, cands[:4], pdate)
         if not best:
             return None
-        season_num, tmdb_first, air_date, _delta = best
+        season_num, tmdb_first, air_date = best
         note = (f"番剧第 1 集首播 {premiere} 对齐 TMDB "
                 f"S{season_num:02d}E{tmdb_first:02d}（首播 {air_date}）")
         offset = tmdb_first - 1
@@ -5391,9 +4682,7 @@ class SpaceCleaner(_PluginBase):
             return int(season_num), tmdb_first, note
         note += f"，集号偏移 {offset:+d}"
         target = hint_ep + offset
-        if target < 1:
-            return None
-        return int(season_num), target, note
+        return (season_num, target, note) if target >= 1 else None
 
     def _rss_pick_tmdb_season(self, tmdb_id: int, pack: Optional[dict],
                               pub_ts: Optional[float], episode: Optional[int]
@@ -5440,7 +4729,7 @@ class SpaceCleaner(_PluginBase):
         if premiere and str((pack or {}).get("premierePrecision") or "day").lower() == "day":
             anchored = self._rss_match_premiere(tmdb_id, main, premiere, hint_ep)
             if anchored:
-                return _keep(anchored[0], anchored[1], anchored[2])
+                return _keep(*anchored)
 
         # _rss_pubts 解析不出发布时间时返回 float("inf")，必须先排除，
         # 否则 datetime.fromtimestamp(inf) 会抛 OverflowError 并中断整轮 RSS。
@@ -5451,42 +4740,17 @@ class SpaceCleaner(_PluginBase):
             except (OverflowError, OSError, ValueError):
                 pub_date = ""
         if pub_date:
-            ordered = sorted([s for s in main if s.get("air_date")],
-                             key=lambda item: item["air_date"])
-            if ordered:
-                started = [s for s in ordered if s["air_date"] <= pub_date]
-                later = [s for s in ordered if s["air_date"] > pub_date]
-                probe = started[-2:] + later[:1]
-                # 候选排序键：优先「首播日不晚于发布日且最接近发布日」的集（delta 最小且非负），
-                # 只有不存在这样的候选时才用「发布日略早于首播日」的集，避免提早放出时选到更晚的集。
-                best: Optional[Tuple[int, int, str, Tuple[int, int]]] = None
-                for season_info in probe:
-                    for ep in self._rss_tmdb_season_episodes(tmdb_id, int(season_info["season"])):
-                        air_date = ep.get("air_date") or ""
-                        if not air_date:
-                            continue
-                        try:
-                            delta = (datetime.strptime(pub_date, "%Y-%m-%d")
-                                     - datetime.strptime(air_date, "%Y-%m-%d")).days
-                        except ValueError:
-                            continue
-                        # 允许发布日略早于首播日（资源提早放出），但不接受超前太多
-                        if delta < -3 or delta > self._ANIBT_EP_TOLERANCE_DAYS:
-                            continue
-                        if hint_ep is not None and int(ep["episode"]) - hint_ep < 0:
-                            continue
-                        rank = (0 if delta >= 0 else 1, abs(delta))
-                        if best is None or rank < best[3]:
-                            best = (int(season_info["season"]), int(ep["episode"]), air_date, rank)
-                if best:
-                    season_num, tmdb_ep, air_date, _rank = best
-                    note = f"按发布时间 {pub_date} 对齐 TMDB S{season_num:02d}E{tmdb_ep:02d}（首播 {air_date}）"
-                    if hint_ep is not None:
-                        offset = tmdb_ep - hint_ep
-                        if 0 <= offset <= 200:
-                            note += f"，集号偏移 {offset:+d}"
-                            return _keep(season_num, hint_ep + offset, note)
-                    return _keep(season_num, tmdb_ep, note)
+            ordered = sorted((s for s in main if s.get("air_date")), key=lambda s: s["air_date"])
+            started = [s for s in ordered if s["air_date"] <= pub_date]
+            later = [s for s in ordered if s["air_date"] > pub_date]
+            best = self._rss_nearest_episode(tmdb_id, started[-2:] + later[:1], datetime.strptime(pub_date, "%Y-%m-%d"),
+                                             published=True, hint_ep=hint_ep)
+            if best:
+                season_num, tmdb_ep, air_date = best
+                note = f"按发布时间 {pub_date} 对齐 TMDB S{season_num:02d}E{tmdb_ep:02d}（首播 {air_date}）"
+                if hint_ep is not None and 0 <= tmdb_ep - hint_ep <= 200:
+                    note += f"，集号偏移 {tmdb_ep - hint_ep:+d}"
+                return _keep(season_num, tmdb_ep, note)
         if year:
             same = [s for s in main if str(s.get("air_date") or "")[:4] == year]
             if len(same) == 1:
@@ -5497,7 +4761,6 @@ class SpaceCleaner(_PluginBase):
                 return None
         if len(main) == 1:
             season_num = int(main[0]["season"])
-            declare_eps = int((pack or {}).get("episodes") or 0)
             tmdb_eps = int(main[0].get("episodes") or 0)
             # TMDB 只有一季、但集数与该 bgmId 的集数不一致时（常见于 TMDB 把多个 Bangumi
             # 条目合并进同一季），无法可靠推断集号偏移，返回 None 让调用方沿用标题解析结果，
@@ -5544,10 +4807,8 @@ class SpaceCleaner(_PluginBase):
                 merged["titles"] = list(dict.fromkeys(list(bgm_pack.get("titles") or [])
                                                       + list(pack.get("titles") or [])))
                 pack = merged
-        titles = list(pack.get("titles") or []) if pack else []
-        for name in (hint.get("titles") or []):
-            if name not in titles:
-                titles.append(name)
+        titles = list((pack or {}).get("titles") or [])
+        titles.extend(name for name in hint.get("titles") or [] if name not in titles)
         tmdb_hint = hint.get("tmdb_id") if hint.get("media_type") in (None, "tv") else None
         if not titles and not tmdb_hint:
             self._rss_log("AniBT识别跳过", rt, "未取得番剧标题，回退通用识别")
@@ -5595,9 +4856,7 @@ class SpaceCleaner(_PluginBase):
         返回 (media, meta, rt)；未开启、无匹配或候选标题仍识别不到 TMDB 媒体时返回
         (None, None, None)。AniBT 官方标题不含集号，命中后用原始发布标题补回季集。
         """
-        if not self._rss_anibt_match:
-            return None, None, None
-        titles = self._rss_anibt_titles(rt)
+        titles = self._rss_anibt_titles(rt) if self._rss_anibt_match else []
         if not titles:
             return None, None, None
         self._rss_log("AniBT 匹配兜底", rt, f"{reason}，候选标题：{' / '.join(titles)}")
@@ -5653,8 +4912,6 @@ class SpaceCleaner(_PluginBase):
     def _rss_ai_parse_json(text: str) -> Optional[dict]:
         """从 LLM 回复中提取 JSON 对象，兼容 ```json 代码块与前后多余说明文字。"""
         raw = str(text or "").strip()
-        if not raw:
-            return None
         # 去掉 ``` 代码块围栏
         fence = re.search(r"```(?:json)?\s*(.+?)\s*```", raw, re.DOTALL | re.IGNORECASE)
         if fence:
@@ -5710,8 +4967,6 @@ class SpaceCleaner(_PluginBase):
     @staticmethod
     def _rss_ai_int(value: Any) -> Optional[int]:
         """把 LLM 回复里的数字字段安全转成 int，无效返回 None。"""
-        if value is None or isinstance(value, bool):
-            return None
         try:
             result = int(str(value).strip())
         except (TypeError, ValueError):
@@ -5759,8 +5014,6 @@ class SpaceCleaner(_PluginBase):
         literal = re.sub(r"\\.", "", replaced)
         bare = re.sub(r"\d\{[\d,]*\}|\d|[()\[\]{}?*+.^$|]", "", literal)
         tokens = re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{2,}", bare)
-        if not tokens:
-            return False
         generic = {
             "1080p", "720p", "2160p", "480p", "4k", "8k", "web", "webdl",
             "webrip", "bluray", "bdrip", "brrip", "dvdrip", "hdtv", "remux",
@@ -5788,9 +5041,7 @@ class SpaceCleaner(_PluginBase):
                 continue
             normalized = self._normalize_api_media_name(name)
             # 同剧不同集/不同季的标题不算负样本，避免把合法窄词误杀。
-            if target and (target in normalized or normalized in target):
-                continue
-            if name in titles:
+            if name in titles or (target and (target in normalized or normalized in target)):
                 continue
             titles.append(name)
             if len(titles) >= limit:
@@ -5800,32 +5051,29 @@ class SpaceCleaner(_PluginBase):
     def _rss_ai_word_verify(self, word: str, rt: str, season: Optional[int], episode: Optional[int],
                             tmdb_id: Optional[int], is_tv: bool) -> bool:
         """用「现有识别词 + 新识别词」解析原始标题，并用无关标题做负样本校验。"""
-        if not self._rss_ai_word_format_ok(word):
-            self._rss_log("识别词校验失败", word, "格式或正则无效")
+        def reject(detail, event="识别词校验失败"):
+            self._rss_log(event, word, detail)
             return False
+
+        if not self._rss_ai_word_format_ok(word):
+            return reject("格式或正则无效")
         try:
             words = list(self._current_custom_words()) + [word]
             meta = MetaInfo(title=rt, custom_words=words)
         except Exception as exc:
-            self._rss_log("识别词校验异常", word, str(exc))
-            return False
-        applied = getattr(meta, "apply_words", None) or []
-        if word not in applied:
-            self._rss_log("识别词校验失败", word, "该识别词未命中原始标题")
-            return False
+            return reject(str(exc), "识别词校验异常")
+        if word not in (getattr(meta, "apply_words", None) or []):
+            return reject("该识别词未命中原始标题")
         if is_tv:
             got_season = getattr(meta, "begin_season", None)
             got_episode = getattr(meta, "begin_episode", None)
             if episode is not None and got_episode != int(episode):
-                self._rss_log("识别词校验失败", word, f"解析集号 {got_episode} != 期望 {episode}")
-                return False
+                return reject(f"解析集号 {got_episode} != 期望 {episode}")
             if season is not None and (got_season or 1) != int(season):
-                self._rss_log("识别词校验失败", word, f"解析季号 {got_season} != 期望 {season}")
-                return False
+                return reject(f"解析季号 {got_season} != 期望 {season}")
         parsed_tmdbid = self._tmdbid_of(meta)
         if tmdb_id and parsed_tmdbid and parsed_tmdbid != int(tmdb_id):
-            self._rss_log("识别词校验失败", word, f"解析 TMDB {parsed_tmdbid} != 期望 {tmdb_id}")
-            return False
+            return reject(f"解析 TMDB {parsed_tmdbid} != 期望 {tmdb_id}")
         # 负样本：规则命中无关标题时拒绝写入，防止宽泛规则污染全局识别。
         for negative in self._rss_ai_negative_titles(meta):
             try:
@@ -5833,9 +5081,7 @@ class SpaceCleaner(_PluginBase):
             except Exception:
                 continue
             if word in (getattr(negative_meta, "apply_words", None) or []):
-                self._rss_log("识别词校验失败", word,
-                              f"规则会命中无关标题「{negative[:80]}」，拒绝写入全局识别词")
-                return False
+                return reject(f"规则会命中无关标题「{negative[:80]}」，拒绝写入全局识别词")
         return True
 
     @staticmethod
@@ -5871,12 +5117,9 @@ class SpaceCleaner(_PluginBase):
 
     def _drop_api_negative_cache_by_title(self, rt: str) -> None:
         """智能助手识别成功后，清掉该标题相关的独立负缓存，避免继续被跳过。"""
-        keys = set()
         try:
-            for cand in [rt] + list(self._rss_title_candidates(rt)):
-                meta = MetaInfo(title=cand)
-                if getattr(meta, "name", ""):
-                    keys.add(self._api_recognize_cache_key(meta))
+            metas = (MetaInfo(title=cand) for cand in [rt, *self._rss_title_candidates(rt)])
+            keys = {self._api_recognize_cache_key(meta) for meta in metas if getattr(meta, "name", "")}
         except Exception:
             return
         if not keys:
@@ -5919,7 +5162,7 @@ class SpaceCleaner(_PluginBase):
             return None
 
     def _rss_ai_fallback(self, item: dict, rt: str, reason: str,
-                         cached_seasons: Optional[List[int]] = None):
+                         cached_seasons: Optional[List[int]] = None, *, deferred: set[str] | None = None):
         """智能助手识别兜底。
 
         触发场景：报文标题识别失败、未识别到 TMDB ID、电视剧无集号、识别出的季号与本地
@@ -5927,10 +5170,9 @@ class SpaceCleaner(_PluginBase):
 
         流程：把原始命名、MoviePilot 解析结果、本地已有季交给「设定-智能助手」配置的
         LLM，要求返回 JSON（标题/类型/TMDB ID/季集 + 一条自定义识别词）；随后
-        1) 校验识别词（现有识别词 + 新词实际解析一次原始标题，季集/TMDB 必须符合预期），
-           校验通过则写入「设定-自定义识别词」，下次由 MoviePilot 自行识别；
-        2) 按 TMDB ID 查询完整媒体信息，季集以识别词解析结果为准，缺失时用 LLM 结果补齐；
-        3) 清掉该标题的独立负缓存并写入独立正缓存。
+        1) 临时套用新词解析一次原始标题，季集/TMDB 必须符合预期；
+        2) 按 ID 或标题查询完整媒体信息，以最终身份复核季集与跨度；
+        3) 核验通过后写入自定义识别词，清掉该标题的独立负缓存并写入独立正缓存。
 
         集号跨度保护：智能助手给出的季集若仍比播放缓存中该季最新集数大出阈值，
         说明复核没有得到可信的季集，此时直接拒绝（同时不写入自定义识别词）。
@@ -5945,30 +5187,33 @@ class SpaceCleaner(_PluginBase):
             self._rss_log("智能助手跳过", rt, f"本轮已失败：{self._rss_ai_failed[key]}")
             return None, None, ""
         if self._rss_ai_calls >= self._rss_ai_max:
-            self._rss_log("智能助手跳过", rt, f"已达本轮调用上限 {self._rss_ai_max} 次")
+            if deferred is not None:
+                deferred.add(item.get("enclosure") or item.get("link") or "")
+            self._rss_log("智能助手延后", rt, f"已达本轮调用上限 {self._rss_ai_max} 次，下轮重试")
             return None, None, ""
         self._rss_ai_calls += 1
         self._rss_log("智能助手识别", rt, f"{reason}（第 {self._rss_ai_calls}/{self._rss_ai_max} 次调用）")
 
-        base_meta = None
+        def reject(reason: str, detail: str | None = None, event: str = "智能助手识别失败"):
+            self._rss_log(event, rt, reason if detail is None else detail)
+            if key:
+                self._rss_ai_failed[key] = reason
+            return None, None, ""
+
         try:
             base_meta = MetaInfo(title=rt)
         except Exception:
-            pass
+            base_meta = None
+        # 在尝试新识别词或调用 TMDB 前独立捕获原名，不能用助手改写后的标题验证它自己的猜测。
+        parsed_name = str(getattr(base_meta, "name", "") or "").strip()
 
         try:
             reply = self._rss_ai_ask(self._rss_ai_prompt(rt, reason, base_meta, cached_seasons))
         except Exception as exc:
-            self._rss_log("智能助手调用失败", rt, str(exc))
-            if key:
-                self._rss_ai_failed[key] = "调用失败"
-            return None, None, ""
+            return reject("调用失败", str(exc), "智能助手调用失败")
         guess = self._rss_ai_parse_json(reply)
         if not guess:
-            self._rss_log("智能助手回复无效", rt, (reply or "")[:200])
-            if key:
-                self._rss_ai_failed[key] = "回复无法解析"
-            return None, None, ""
+            return reject("回复无法解析", (reply or "")[:200], "智能助手回复无效")
 
         title = str(guess.get("title") or "").strip()
         tmdb_id = self._rss_ai_int(guess.get("tmdb_id"))
@@ -5977,44 +5222,27 @@ class SpaceCleaner(_PluginBase):
         episode = self._rss_ai_int(guess.get("episode")) if is_tv else None
         if is_tv and season is None:
             season = 1
-        if is_tv and (season is None or int(season) < 1):
-            self._rss_log("智能助手识别失败", rt, "电视剧季号必须大于 0")
-            if key:
-                self._rss_ai_failed[key] = "季号无效"
-            return None, None, ""
+        if is_tv and season < 1:
+            return reject("季号无效", "电视剧季号必须大于 0")
         self._rss_log("智能助手结果", rt,
                       f"《{title}》 TMDB={tmdb_id or '无'} "
                       f"{'S%02d' % season if season is not None else ''}"
                       f"{'E%02d' % episode if episode is not None else ''} "
                       f"依据={str(guess.get('reason') or '')[:80]}")
         if not title and not tmdb_id:
-            self._rss_log("智能助手识别失败", rt, "未给出标题与 TMDB ID")
-            if key:
-                self._rss_ai_failed[key] = "结果不完整"
-            return None, None, ""
-        if is_tv and (episode is None or int(episode) < 1):
-            self._rss_log("智能助手识别失败", rt, "电视剧集号必须大于 0")
-            if key:
-                self._rss_ai_failed[key] = "集号无效"
-            return None, None, ""
-        if cached_seasons and is_tv and season is not None and int(season) not in cached_seasons:
+            return reject("结果不完整", "未给出标题与 TMDB ID")
+        if is_tv and not episode:
+            return reject("集号无效", "电视剧集号必须大于 0")
+        if cached_seasons and is_tv and season not in cached_seasons:
             cached_text = "、".join(f"S{s:02d}" for s in cached_seasons)
-            self._rss_log("智能助手结果不采用", rt,
-                          f"S{int(season):02d} 仍与播放缓存季（{cached_text}）不一致")
-            if key:
-                self._rss_ai_failed[key] = "季号仍不一致"
-            return None, None, ""
+            return reject("季号仍不一致", f"S{season:02d} 仍与播放缓存季（{cached_text}）不一致", "智能助手结果不采用")
         # 集号跨度保护：复核结果仍比该季已缓最新集数大出阈值时不予采用，
         # 避免按异常季集入库，也避免把无效识别词写进「设定-自定义识别词」。
-        if is_tv and episode is not None and tmdb_id and self._rss_ep_gap > 0:
-            known_ep = self._rss_latest_watched_ep(int(tmdb_id), int(season) if season is not None else 1)
-            if known_ep is not None and int(episode) >= int(known_ep) + self._rss_ep_gap:
-                self._rss_log("智能助手结果不采用", rt,
-                              f"S{int(season or 1):02d}E{int(episode):02d} 仍超过播放缓存该季最新集 "
-                              f"E{int(known_ep):02d} 达 {int(episode) - int(known_ep)} 集")
-                if key:
-                    self._rss_ai_failed[key] = "集号仍超跨度"
-                return None, None, ""
+        if is_tv and tmdb_id and self._rss_ep_gap > 0:
+            known_ep = self._rss_latest_watched_ep(tmdb_id, season)
+            if known_ep is not None and episode >= int(known_ep) + self._rss_ep_gap:
+                return reject("集号仍超跨度", f"S{season:02d}E{episode:02d} 仍超过播放缓存该季最新集 "
+                              f"E{int(known_ep):02d} 达 {episode - int(known_ep)} 集", "智能助手结果不采用")
 
         # 生成并校验自定义识别词：优先用智能助手给出的，无效时自造窄匹配规则。
         # 先只做预演，TMDB 查询成功且调用方最终采用后才写入全局识别词。
@@ -6022,12 +5250,8 @@ class SpaceCleaner(_PluginBase):
         if self._rss_ai_add_words:
             candidates = [str(guess.get("word") or "").strip(),
                           self._rss_ai_build_word(rt, title, season, episode, tmdb_id, is_tv)]
-            for cand in candidates:
-                if not cand:
-                    continue
-                if self._rss_ai_word_verify(cand, rt, season, episode, tmdb_id, is_tv):
-                    word_pending = cand
-                    break
+            word_pending = next((word for word in candidates if word and self._rss_ai_word_verify(
+                word, rt, season, episode, tmdb_id, is_tv)), "")
 
         # 预演识别词时只在本次解析中临时附加，不写入全局配置。
         meta = None
@@ -6041,10 +5265,7 @@ class SpaceCleaner(_PluginBase):
             try:
                 meta = MetaInfo(title=rt)
             except Exception:
-                self._rss_log("智能助手识别失败", rt, "标题解析异常")
-                if key:
-                    self._rss_ai_failed[key] = "标题解析异常"
-                return None, None, ""
+                return reject("标题解析异常")
         if is_tv:
             if getattr(meta, "begin_season", None) is None or int(meta.begin_season) != int(season):
                 meta.begin_season = int(season)
@@ -6055,30 +5276,42 @@ class SpaceCleaner(_PluginBase):
 
         media = self._rss_ai_recognize_media(meta, guess)
         if not media or not getattr(media, "tmdb_id", None):
-            self._rss_log("智能助手识别失败", rt, "TMDB 未查到对应媒体")
-            if key:
-                self._rss_ai_failed[key] = "TMDB 查询失败"
-            return None, None, ""
+            return reject("TMDB 查询失败", "TMDB 未查到对应媒体")
+        if tmdb_id and tmdb_id != self._rss_ai_int(media.tmdb_id):
+            return reject("TMDB 身份不一致")
+        if media.type != (MediaType.TV if is_tv else MediaType.MOVIE):
+            return reject("媒体类型不一致")
         # TMDB 详情查询可能重置季集（按 ID 查询会重建 meta 的季信息），这里再兜一次
         if is_tv:
             if getattr(meta, "begin_episode", None) is None:
                 meta.begin_episode = int(episode)
             if getattr(meta, "begin_season", None) is None:
                 meta.begin_season = int(season)
+            # 识别词按助手给出的季集预演过。查询后发生变化时，该词已不适用于最终结果。
+            if (self._rss_ai_int(meta.begin_season), self._rss_ai_int(meta.begin_episode)) != (season, episode):
+                return reject("TMDB 查询后季集不一致")
+            # 按标题找回的 TMDB ID 在调用前可能未知，须用实际 ID 的播放缓存重新判断。
+            known = self._rss_cached_seasons(media.tmdb_id)
+            if known and season not in known:
+                exists = (not cached_seasons and season > max(known)
+                          and self._rss_tmdb_season_exists(media.tmdb_id, season))
+                if exists is None and deferred is not None:
+                    deferred.add(item.get("enclosure") or item.get("link") or "")
+                    return None, None, ""
+                if not exists:
+                    return reject("季号仍不一致")
+            gap = self._rss_ep_gap_hit(media, season, episode)
+            if gap is not None:
+                return reject("集号仍超跨度", gap[0], "智能助手结果不采用")
         # 名称一致性校验：LLM 可能给出与资源无关的 TMDB ID（实测把「青之箱」判成
         # 「华氏风云」258780），此时既不能写识别词，也不能写识别成功缓存，否则
         # 该标题后续所有报文都会持续命中错误媒体。
-        parsed_name = getattr(meta, "name", "") or title
-        if not self._media_name_matches(parsed_name, media):
-            self._rss_log("智能助手结果不采用", rt,
-                          f"《{media.title}》(TMDB={media.tmdb_id}) 与解析名称「{parsed_name}」不一致")
-            if key:
-                self._rss_ai_failed[key] = "结果与解析名称不一致"
-            return None, None, ""
+        if (not self._media_name_matches(parsed_name, media)
+                or (word_pending and not self._media_name_matches(getattr(meta, "name", ""), media))):
+            return reject("结果与解析名称不一致", f"《{media.title}》(TMDB={media.tmdb_id}) 与解析名称「{parsed_name}」不一致",
+                          "智能助手结果不采用")
         # 只有 TMDB 已确认媒体、季集也通过后续校验后才提交全局识别词。
-        word_saved = ""
-        if word_pending and self._rss_ai_save_word(word_pending):
-            word_saved = word_pending
+        word_saved = word_pending if word_pending and self._rss_ai_save_word(word_pending) else ""
         self._drop_api_negative_cache_by_title(rt)
         try:
             self._save_api_success_cache(self._api_recognize_cache_key(meta), parsed_name, media)
@@ -6095,6 +5328,67 @@ class SpaceCleaner(_PluginBase):
                      + (f"已添加识别词: {word_saved}" if word_saved else "未添加识别词（校验未通过）")
             )
         return media, meta, rt
+
+    def _recognize_by_name(self, name: str, *, subtitle: str = "", write_cache: bool = True,
+                           failed_candidates: Optional[Dict[str, str]] = None,
+                           source_label: str = "", log=None) -> Tuple[Optional[MediaInfo], MetaInfo]:
+        """按统一缓存顺序识别；RSS 可暂存失败候选，监听可禁写独立缓存。"""
+        meta = MetaInfo(title=name, subtitle=subtitle)
+        if source_label:
+            self._rss_log_meta(source_label, name, meta)
+        if not meta.name:
+            return None, meta
+
+        log = log or self._rename_log
+        rss = failed_candidates is not None
+        cache_key = self._api_recognize_cache_key(meta)
+        success_media = self._get_api_success_cache_media(cache_key, meta)
+        if success_media:
+            action = "命中空间清理器识别成功独立缓存" if rss else "命中识别成功缓存"
+            log(action, name, f"TMDB={success_media.tmdb_id} 《{success_media.title}》")
+            return self._complete_media_by_tmdbid(meta, success_media), meta
+
+        if failed_candidates is not None and cache_key in failed_candidates:
+            log("命中本条 RSS 临时负缓存", name, "相同标题已失败，跳过重复 API 调用")
+            return None, meta
+        if self._has_api_negative_cache(cache_key):
+            action = "命中空间清理器独立负缓存" if rss else "命中识别失败缓存"
+            log(action, name, "跳过识别和下载" if rss else "跳过识别")
+            if failed_candidates is not None:
+                failed_candidates[cache_key] = meta.name
+            return None, meta
+
+        native_media = self._get_tmdb_local_cache_media(meta)
+        if native_media:
+            action = "命中TMDB识别缓存" if rss else "命中本地识别缓存"
+            log(action, name, f"TMDB={native_media.tmdb_id} 《{native_media.title}》")
+            if write_cache:
+                self._save_api_success_cache(cache_key, meta.name, native_media)
+            return self._complete_media_by_tmdbid(meta, native_media), meta
+
+        tmdb_module = self.chain.modulemanager.get_running_module("TheMovieDbModule")
+        if not tmdb_module:
+            log("识别异常", name, "TMDB 官方识别模块未运行")
+            return None, meta
+        try:
+            media = tmdb_module.recognize_media(meta=meta, cache=False)
+        except Exception as exc:
+            log("识别异常", name, f"TMDB 官方 API 调用失败: {exc}")
+            return None, meta
+
+        if media:
+            if write_cache:
+                self._save_api_success_cache(cache_key, meta.name, media)
+            log("TMDB官方API识别成功", name, f"TMDB={media.tmdb_id} 《{media.title}》")
+            return media, meta
+
+        if failed_candidates is not None:
+            failed_candidates[cache_key] = meta.name
+        elif write_cache:
+            self._save_api_negative_cache(cache_key, meta.name)
+        detail = "TMDB 官方 API 未匹配到媒体，暂存失败候选" if rss else "TMDB 官方 API 未匹配到媒体"
+        log("识别未命中", name, detail)
+        return None, meta
 
     def _rss_id(self, item: dict, rt: str):
         """洗版模式：用 RSS 报文标题识别（AniBT 源由 _rss_id_anibt 优先处理）。
@@ -6115,73 +5409,16 @@ class SpaceCleaner(_PluginBase):
         # 当前 RSS 资源内暂存所有失败候选；所有候选全部失败时才落盘负缓存。
         failed_candidates: Dict[str, str] = {}
 
-        def _try_recognize(title: str, subtitle: str = "", source_label: str = ""):
-            """尝试用给定标题做独立缓存、本地识别缓存和 TMDB 识别，返回 (media, meta, ok)。"""
-            meta = MetaInfo(title=title, subtitle=subtitle)
-            self._rss_log_meta(source_label, title, meta)
-            if not meta.name:
-                return None, meta, False
-
-            cache_key = self._api_recognize_cache_key(meta)
-
-            # 第一层：读取空间清理器识别成功独立缓存，命中后直接用缓存重建媒体信息。
-            success_media = self._get_api_success_cache_media(cache_key, meta)
-            if success_media:
-                self._rss_log("命中空间清理器识别成功独立缓存", title,
-                              f"TMDB={success_media.tmdb_id} 《{success_media.title}》")
-                success_media = self._complete_media_by_tmdbid(meta, success_media)
-                return success_media, meta, True
-
-            # 第二层：读取空间清理器独立负缓存；命中后直接跳过识别及添加下载。
-            if cache_key in failed_candidates:
-                self._rss_log("命中本条 RSS 临时负缓存", title, "相同标题已失败，跳过重复 API 调用")
-                return None, meta, False
-            if self._has_api_negative_cache(cache_key):
-                failed_candidates[cache_key] = meta.name
-                self._rss_log("命中空间清理器独立负缓存", title, "跳过识别和下载")
-                return None, meta, False
-
-            # 第三层：读取 MoviePilot 自带识别缓存并重建 MediaInfo，不请求 TMDB 详情接口。
-            native_media = self._get_tmdb_local_cache_media(meta)
-            if native_media:
-                self._rss_log("命中TMDB识别缓存", title,
-                              f"TMDB={native_media.tmdb_id} 《{native_media.title}》")
-                # 识别成功结果同步写入独立正缓存，后续相同标题报文直接命中。
-                self._save_api_success_cache(cache_key, meta.name, native_media)
-                native_media = self._complete_media_by_tmdbid(meta, native_media)
-                return native_media, meta, True
-
-            # 第四层：以上均未命中，直接调用正在运行的 TMDB 官方模块并绕过其识别缓存。
-            tmdb_module = self.chain.modulemanager.get_running_module("TheMovieDbModule")
-            if not tmdb_module:
-                self._rss_log("识别异常", title, "TMDB 官方识别模块未运行")
-                return None, meta, False
-            try:
-                media = tmdb_module.recognize_media(meta=meta, cache=False)
-            except Exception as exc:
-                self._rss_log("识别异常", title, f"TMDB 官方 API 调用失败: {exc}")
-                return None, meta, False
-
-            if media:
-                # 写入识别成功独立缓存，后续相同标题报文直接使用缓存结果。
-                self._save_api_success_cache(cache_key, meta.name, media)
-                self._rss_log("TMDB官方API识别成功", title,
-                              f"TMDB={media.tmdb_id} 《{media.title}》")
-                return media, meta, True
-
-            # 当前候选失败先暂存；只有本条 RSS 的所有候选都失败时，外层统一写入负缓存。
-            failed_candidates[cache_key] = meta.name
-            self._rss_log("识别未命中", title, "TMDB 官方 API 未匹配到媒体，暂存失败候选")
-            return None, meta, False
-
         # 直接使用 RSS 报文标题识别：按 "/" 拆分的不同译名逐个作为候选
         # （每个候选 = 译名 + 集号/质量标记，避免多个译名合并识别导致失败）。
         cands = self._rss_title_candidates(rt)
         self._rss_log("识别", rt, f"标题识别，共 {len(cands)} 个候选")
         best_media, best_meta, best_c = None, None, ""
         for c in cands:
-            media, meta, ok = _try_recognize(c, subtitle=item.get("description", ""), source_label="标题候选")
-            if not ok:
+            media, meta = self._recognize_by_name(
+                c, subtitle=item.get("description", ""), failed_candidates=failed_candidates,
+                source_label="标题候选", log=self._rss_log)
+            if not media:
                 continue
             # 优先选用带集号的识别结果
             if meta.begin_episode is not None:
@@ -6335,37 +5572,58 @@ class SpaceCleaner(_PluginBase):
                       f"MP识别 S{season:02d}" + (f"E{episode:02d}" if episode is not None else "（无集号）"))
         return season, episode
 
-    def _rss_rule_pass(self, item: dict, m=None) -> bool:
-        """按选中的优先级规则组过滤 RSS 资源；未选择规则组时直接通过。"""
+    def _rss_rule_pass(self, item: dict, m=None) -> bool | None:
+        """True 放行，False 明确拒绝，None 表示未能执行指定规则，本次不提交且下轮再筛。"""
         group = (self._rss_rule_group or "").strip()
         if not group:
             return True
         try:
+            # MP 对缺失或不适用的组会原样返回输入。普通 RSS 没有媒体上下文，
+            # 限定媒体类型的组也必须延期，不能把未经过滤的报文当成已通过。
+            if not RuleHelper().get_rule_group_by_media(media=m, group_names=[group]):
+                logger.warning(f"SC-RSS 优先级规则组「{group}」不存在或不适用于当前媒体，下轮重试")
+                return None
             ti = TorrentInfo(title=item.get("title", ""), description=item.get("description", "") or "",
                              enclosure=item.get("enclosure", "") or item.get("link", ""),
                              page_url=item.get("link", ""), size=item.get("size", 0))
             kept = self._get_chain().filter_torrents(rule_groups=[group], torrent_list=[ti], mediainfo=m)
+            if kept is None:
+                logger.warning(f"SC-RSS 优先级规则组未返回结果（{group}），下轮重试")
+                return None
             if not kept:
                 self._rss_log("规则组过滤跳过", item.get("title", ""), f"不符合优先级规则组「{group}」")
                 return False
             return True
         except Exception as e:
-            logger.warning(f"SC-RSS 优先级规则组过滤失败（{group}）: {e}，本条不过滤")
-            return True
+            logger.warning(f"SC-RSS 优先级规则组过滤失败（{group}）: {e}，下轮重试")
+            return None
 
     def _rss_dl_add(self, item: dict, m, meta: MetaInfo, *, rule_checked: bool = False) -> bool:
         """提交单条洗版资源；收集阶段已筛规则时不再重复筛选，独立调用仍检查。"""
+        return self._rss_download(item, rule_checked, recognized=(m, meta))
+
+    def _rss_add_direct(self, item: dict, *, rule_checked: bool = False) -> bool:
+        """普通 RSS 不做 TMDB 识别，直接通过下载器实例添加。"""
+        return self._rss_download(item, rule_checked)
+
+    def _rss_download(self, item, rule_checked, recognized=None) -> bool:
+        """共享提交前的停止和规则检查，洗版另带媒体与解析信息。"""
         stop_event = self._stop_event
         try:
             if stop_event.is_set():
                 return False
-            enc = item.get("enclosure", "") or item.get("link", "")
+            enc = item.get("enclosure") or item.get("link", "")
             if not enc:
                 return False
-            if not rule_checked and not self._rss_rule_pass(item, m):
-                return False
+            if not rule_checked:
+                allowed = self._rss_rule_pass(item, recognized[0]) if recognized else self._rss_rule_pass(item)
+                if not allowed:
+                    return False
             if stop_event.is_set():
                 return False
+            if not recognized:
+                return self._rss_direct_torrent(item, enc, stop_event)
+            m, meta = recognized
             ti = TorrentInfo(title=item.get("title", ""), description="",
                              enclosure=enc, page_url=item.get("link", ""), size=item.get("size", 0))
             ctx = Context(meta_info=meta, media_info=m, torrent_info=ti)
@@ -6378,9 +5636,7 @@ class SpaceCleaner(_PluginBase):
                     downloader=self._rss_dl or None,
                     save_path=self._rss_save_path or None,
                     username="SC-RSS", return_detail=True)
-                if isinstance(result, tuple):
-                    return result
-                return result, None
+                return result if isinstance(result, tuple) else (result, None)
 
             # 优先使用代理：开启且已配置系统代理时，先用代理取种子文件内容再交下载链；
             # 失败则关闭代理，回退直连（由下载链自行获取种子）再试一次。
@@ -6390,85 +5646,60 @@ class SpaceCleaner(_PluginBase):
                 if content is None:
                     logger.warning(f"SC-RSS 代理获取种子文件失败: {m.title} {perr}，回退直连")
             h, err = _do_download(content)
-            if h:
-                self._rss_schedule_rename(h, m, meta, item.get("title", ""))
-                return True
-            if stop_event.is_set():
-                return False
-            if content is not None:
-                # 代理路径失败：关闭代理回退直连再试一次
+            if not h:
+                if stop_event.is_set():
+                    return False
+                if content is None:
+                    if err:
+                        logger.warning(f"SC-RSS 下载失败: {m.title} {err}")
+                    return False
                 logger.warning(f"SC-RSS 下载失败: {m.title} {err}，关闭代理回退直连重试")
-                h2, err2 = _do_download()
-                if h2:
-                    logger.info(f"SC-RSS 直连重试下载成功: {m.title}")
-                    self._rss_schedule_rename(h2, m, meta, item.get("title", ""))
-                    return True
-                logger.warning(f"SC-RSS 直连重试下载仍失败: {m.title} {err2}")
-                return False
-            if err:
-                logger.warning(f"SC-RSS 下载失败: {m.title} {err}")
-            return False
+                h, err = _do_download()
+                if not h:
+                    logger.warning(f"SC-RSS 直连重试下载仍失败: {m.title} {err}")
+                    return False
+                logger.info(f"SC-RSS 直连重试下载成功: {m.title}")
+            self._rss_schedule_rename(h, m, meta, item.get("title", ""))
+            return True
         except Exception as e:
-            logger.error(f"RSS dl err {e}")
+            logger.error(f"RSS {'dl' if recognized else 'direct add'} err {e}")
             return False
 
-    def _rss_add_direct(self, item: dict) -> bool:
-        """未开启洗版模式：不做 TMDB 识别，直接把种子添加到下载器。
-        通过下载器实例添加：磁链直接传 URL，种子文件先下载内容再添加。"""
-        stop_event = self._stop_event
-        try:
-            if stop_event.is_set():
-                return False
-            enc = item.get("enclosure", "") or item.get("link", "")
-            if not enc:
-                return False
-            if not self._rss_rule_pass(item):
-                return False
-            if stop_event.is_set():
-                return False
-            helper = DownloaderHelper()
-            if self._rss_dl:
-                svc = helper.get_service(name=self._rss_dl)
-            else:
-                svcs = helper.get_services() or {}
-                svc = None
-                for s in svcs.values():
-                    if s.config and getattr(s.config, "enabled", True) and not s.instance.is_inactive():
-                        svc = s
-                        break
-            if not svc or not svc.instance:
-                logger.warning("SC-RSS 未找到可用下载器，无法直接添加种子")
-                return False
-            downloader = svc.instance
-            content = enc
-            # 非磁链：先下载 .torrent 文件内容
-            if not enc.lower().startswith("magnet:"):
-                content = self._rss_fetch_torrent(enc, tag=f"（{item.get('title', '')}）")
-                if not content:
-                    return False
-            if stop_event.is_set():
-                return False
-            r = downloader.add_torrent(content=content, download_dir=self._rss_save_path or None)
-            # add_torrent 约定返回 (是否成功, 新增种子ID列表)，兼容旧版返回 bool/str
-            ok, ids = False, []
-            if isinstance(r, tuple):
-                ok = bool(r[0])
-                if len(r) > 1 and isinstance(r[1], (list, tuple)):
-                    ids = [str(x) for x in r[1] if x]
-            else:
-                ok = bool(r)
-            if ok and ids:
-                self._rss_schedule_rename(ids[0], orig_name=item.get("title", ""))
-            return ok
-        except Exception as e:
-            logger.error(f"RSS direct add err {e}")
+    def _rss_direct_torrent(self, item, enc, stop_event) -> bool:
+        """磁链直接传 URL，种子文件先下载内容再添加。"""
+        helper = DownloaderHelper()
+        if self._rss_dl:
+            svc = helper.get_service(name=self._rss_dl)
+        else:
+            services = (helper.get_services() or {}).values()
+            svc = next((s for s in services if s.config and getattr(s.config, "enabled", True)
+                        and not s.instance.is_inactive()), None)
+        if not svc or not svc.instance:
+            logger.warning("SC-RSS 未找到可用下载器，无法直接添加种子")
             return False
+        downloader = svc.instance
+        content = enc
+        if not enc.lower().startswith("magnet:"):
+            content = self._rss_fetch_torrent(enc, tag=f"（{item.get('title', '')}）")
+            if not content:
+                return False
+        if stop_event.is_set():
+            return False
+        result = downloader.add_torrent(content=content, download_dir=self._rss_save_path or None)
+        # add_torrent 返回 (是否成功, 新增种子ID列表)，旧版仅返回 bool/str。
+        if not isinstance(result, tuple):
+            return bool(result)
+        ok = bool(result[0])
+        if ok and len(result) > 1 and isinstance(result[1], (list, tuple)):
+            first = next((str(x) for x in result[1] if x), None)
+            if first is not None:
+                self._rss_schedule_rename(first, orig_name=item.get("title", ""))
+        return ok
 
     @staticmethod
     def _rss_size_str(item: dict) -> str:
-        sz = item.get("size", 0) or 0
         try:
-            sz = float(sz)
+            sz = float(item.get("size") or 0)
         except (ValueError, TypeError):
             return ""
         if sz <= 0:
@@ -6482,25 +5713,12 @@ class SpaceCleaner(_PluginBase):
     def _rss_notify_text(self, item: dict, meta: MetaInfo, m=None, se_fmt: str = "") -> str:
         """通知正文：仅含类别、质量、大小、名称（不含描述）。"""
         # 类别：优先 TMDB 识别的媒体类型，否则用本地解析
-        cat = ""
-        if m is not None and getattr(m, "type", None):
-            cat = m.type.value if hasattr(m.type, "value") else str(m.type)
-        elif getattr(meta, "type", None):
-            cat = meta.type.value if hasattr(meta.type, "value") else str(meta.type)
-        quality = getattr(meta, "resource_pix", "") or getattr(meta, "edition", "") or ""
-        size = self._rss_size_str(item)
+        category = getattr(m, "type", None) or getattr(meta, "type", None)
+        quality = getattr(meta, "resource_pix", "") or getattr(meta, "edition", "")
+        fields = (("类别", getattr(category, "value", category)), ("质量", quality), ("大小", self._rss_size_str(item)))
+        lines = [f"{key}: {value}" for key, value in fields if value]
         # 名称：TMDB 标题优先，否则用报文标题
-        if m is not None and getattr(m, "title", None):
-            name = f"{m.title} {se_fmt}".strip()
-        else:
-            name = item.get("title", "")
-        lines = []
-        if cat:
-            lines.append(f"类别: {cat}")
-        if quality:
-            lines.append(f"质量: {quality}")
-        if size:
-            lines.append(f"大小: {size}")
+        name = f"{m.title} {se_fmt}".strip() if getattr(m, "title", None) else item.get("title", "")
         lines.append(f"名称: {name}")
         return "\n".join(lines)
 
@@ -6508,12 +5726,7 @@ class SpaceCleaner(_PluginBase):
         """RSS 处理过程日志。下载历史不持久化，但过程写入 MoviePilot 运行日志，
         便于排查识别与洗版判定。格式：[SC-RSS] 动作 | 标题 | 详情。"""
         try:
-            msg = f"[SC-RSS] {a}"
-            if title:
-                msg += f" | {title}"
-            if r:
-                msg += f" | {r}"
-            logger.info(msg)
+            logger.info(" | ".join(str(part) for part in (f"[SC-RSS] {a}", title, r) if part))
         except Exception:
             pass
 
@@ -6532,59 +5745,8 @@ class SpaceCleaner(_PluginBase):
             pass
 
     def _recognize_media_by_name(self, name: str, write_cache: bool = True) -> Tuple[Optional[MediaInfo], MetaInfo]:
-        """按种子名称识别媒体，优先使用插件识别缓存。
-
-        识别顺序与 RSS 保持一致：MetaInfo 解析（套用自定义识别词）→ 识别成功独立正缓存
-        → 独立负缓存（命中则跳过）→ MoviePilot 本地识别缓存 → TMDB 官方 API。
-        命中缓存后按 tmdb_id 补全季集详情。返回 (media, meta)，识别失败时 media 为 None。
-        write_cache=False 时（如本地搜索/订阅下载触发的识别）只读缓存、不写入插件独立缓存。
-        """
-        meta = MetaInfo(title=name)
-        if not meta.name:
-            return None, meta
-        cache_key = self._api_recognize_cache_key(meta)
-
-        # 1. 识别成功独立正缓存
-        success_media = self._get_api_success_cache_media(cache_key, meta)
-        if success_media:
-            self._rename_log("命中识别成功缓存", name,
-                             f"TMDB={success_media.tmdb_id} 《{success_media.title}》")
-            return self._complete_media_by_tmdbid(meta, success_media), meta
-
-        # 2. 独立负缓存：命中直接跳过
-        if self._has_api_negative_cache(cache_key):
-            self._rename_log("命中识别失败缓存", name, "跳过识别")
-            return None, meta
-
-        # 3. MoviePilot 本地识别缓存
-        native_media = self._get_tmdb_local_cache_media(meta)
-        if native_media:
-            self._rename_log("命中本地识别缓存", name,
-                             f"TMDB={native_media.tmdb_id} 《{native_media.title}》")
-            if write_cache:
-                self._save_api_success_cache(cache_key, meta.name, native_media)
-            return self._complete_media_by_tmdbid(meta, native_media), meta
-
-        # 4. TMDB 官方 API（绕过其识别缓存）
-        tmdb_module = self.chain.modulemanager.get_running_module("TheMovieDbModule")
-        if not tmdb_module:
-            self._rename_log("识别异常", name, "TMDB 官方识别模块未运行")
-            return None, meta
-        try:
-            media = tmdb_module.recognize_media(meta=meta, cache=False)
-        except Exception as exc:
-            self._rename_log("识别异常", name, f"TMDB 官方 API 调用失败: {exc}")
-            return None, meta
-        if media:
-            if write_cache:
-                self._save_api_success_cache(cache_key, meta.name, media)
-            self._rename_log("TMDB官方API识别成功", name,
-                             f"TMDB={media.tmdb_id} 《{media.title}》")
-            return media, meta
-        if write_cache:
-            self._save_api_negative_cache(cache_key, meta.name)
-        self._rename_log("识别未命中", name, "TMDB 官方 API 未匹配到媒体")
-        return None, meta
+        """按种子名称识别；本地下载监听可只读插件缓存。"""
+        return self._recognize_by_name(name, write_cache=write_cache, log=self._rename_log)
 
     def _rename_season_episode(self, media, meta) -> str:
         """构建季集字符串（S01E01 两位数格式），电影返回空。"""
@@ -6660,32 +5822,58 @@ class SpaceCleaner(_PluginBase):
         season_episode(S01E01)/part/videoFormat/releaseGroup/videoCodec 等），
         并通过 get_rename_path 渲染以支持智能重命名事件；主程序链路不可用时
         回退到精简变量字典 + Jinja2 直接渲染。渲染失败返回空串（保持原名）。"""
-        rename_dict: Optional[Dict[str, Any]] = None
+        handler = None
         try:
             from app.modules.filemanager.transhandler import TransHandler
-            rename_dict = TransHandler().get_naming_dict(meta=meta, mediainfo=media)
+            handler = TransHandler()
+            rename_dict = handler.get_naming_dict(meta=meta, mediainfo=media)
         except Exception as exc:
             self._rename_log("命名字典构建失败", orig_name, f"{exc}，回退精简变量")
-        if not rename_dict:
-            rename_dict = self._fallback_rename_dict(media, meta, orig_name)
+            rename_dict = None
+        handler_error = None
+        if rename_dict:
             try:
-                from jinja2 import Template
-                return self._sanitize_torrent_name(Template(fmt).render(**rename_dict))
+                rendered = handler.get_rename_path(template_string=fmt, rename_dict=rename_dict)
+                return self._sanitize_torrent_name(str(rendered))
             except Exception as exc:
-                self._rename_log("模板渲染失败", orig_name, str(exc))
-                return ""
+                handler_error = exc
+        else:
+            rename_dict = self._fallback_rename_dict(media, meta, orig_name)
         try:
-            from app.modules.filemanager.transhandler import TransHandler
-            rendered = TransHandler().get_rename_path(template_string=fmt, rename_dict=rename_dict)
-            return self._sanitize_torrent_name(str(rendered))
+            from jinja2 import Template
+            return self._sanitize_torrent_name(Template(fmt).render(**rename_dict))
         except Exception as exc:
-            # 主程序渲染异常时用 Jinja2 兜底，避免整轮重命名中断
-            try:
-                from jinja2 import Template
-                return self._sanitize_torrent_name(Template(fmt).render(**rename_dict))
-            except Exception:
-                self._rename_log("模板渲染失败", orig_name, str(exc))
-                return ""
+            self._rename_log("模板渲染失败", orig_name, str(handler_error or exc))
+            return ""
+
+    def _rename_torrent(self, qbc, thash, info, current, tag, stop_event, *,
+                        label=None, media=None, meta=None, write_cache=True) -> bool:
+        """共用显示名与标签操作。批量扫描没有监听来源，空模板时留待下次处理。"""
+        listening = label is not None
+        if self._rename_skip_tagged and tag and tag in (t.strip() for t in str(info.get("tags") or "").split(",")):
+            return False
+        if not listening:
+            media, meta = self._recognize_media_by_name(current)
+        elif media is None or meta is None:
+            media, meta = self._recognize_media_by_name(current, write_cache=write_cache)
+        if stop_event.is_set():
+            return False
+        if not media:
+            if listening:
+                self._rename_log(label, current, "识别失败，保持原名")
+            return False
+        new_name = self._render_rename(self._rename_format, meta, media, current)
+        if stop_event.is_set() or (not new_name and not listening):
+            return False
+        changed = bool(new_name and new_name != current)
+        if changed:
+            qbc.torrents_rename(torrent_hash=thash, new_torrent_name=new_name)
+        if not stop_event.is_set() and self._rename_skip_tagged and tag:
+            with suppress(Exception):
+                qbc.torrents_add_tags(tags=tag, torrent_hashes=thash)
+        if changed:
+            self._rename_log(f"{label or ''}重命名", current, f"-> {new_name}")
+        return changed
 
     def _rename_run(self) -> None:
         """扫描下载器，按模板重命名种子显示名（仅 qBittorrent）。"""
@@ -6748,40 +5936,12 @@ class SpaceCleaner(_PluginBase):
                         cur_name = (t.get("name") or "").strip()
                         if not thash or not cur_name:
                             continue
-                        if self._rename_skip_tagged and tag:
-                            cur_tags = [x.strip() for x in str(t.get("tags") or "").split(",") if x.strip()]
-                            if tag in cur_tags:
-                                skipped += 1
-                                continue
-                        media, meta = self._recognize_media_by_name(cur_name)
-                        if stop_event.is_set():
+                        if self._rename_torrent(qbc, thash, t, cur_name, tag, stop_event):
+                            renamed += 1
+                        elif stop_event.is_set():
                             return
-                        if not media:
+                        else:
                             skipped += 1
-                            continue
-                        new_name = self._render_rename(self._rename_format, meta, media, cur_name)
-                        if stop_event.is_set():
-                            return
-                        if not new_name:
-                            skipped += 1
-                            continue
-                        if new_name == cur_name:
-                            # 名称已符合模板：补打标签，避免下轮重复识别
-                            if self._rename_skip_tagged and tag:
-                                try:
-                                    qbc.torrents_add_tags(tags=tag, torrent_hashes=thash)
-                                except Exception:
-                                    pass
-                            skipped += 1
-                            continue
-                        qbc.torrents_rename(torrent_hash=thash, new_torrent_name=new_name)
-                        if not stop_event.is_set() and self._rename_skip_tagged and tag:
-                            try:
-                                qbc.torrents_add_tags(tags=tag, torrent_hashes=thash)
-                            except Exception:
-                                pass
-                        renamed += 1
-                        self._rename_log("重命名", cur_name, f"-> {new_name}")
                     except Exception as exc:
                         failed += 1
                         self._rename_log("重命名失败", (t.get("name") if isinstance(t, dict) else "") or "", str(exc))
@@ -6866,35 +6026,8 @@ class SpaceCleaner(_PluginBase):
             cur_name = cur_name.strip()
             if not cur_name:
                 return
-            if self._rename_skip_tagged and tag:
-                cur_tags = [x.strip() for x in str(info.get("tags") or "").split(",") if x.strip()]
-                if tag in cur_tags:
-                    return
-            m, mt = media, meta
-            if m is None or mt is None:
-                m, mt = self._recognize_media_by_name(cur_name, write_cache=write_cache)
-            if stop_event.is_set():
-                return
-            if not m:
-                self._rename_log(label, cur_name, "识别失败，保持原名")
-                return
-            new_name = self._render_rename(self._rename_format, mt, m, cur_name)
-            if stop_event.is_set():
-                return
-            if not new_name or new_name == cur_name:
-                if self._rename_skip_tagged and tag:
-                    try:
-                        qbc.torrents_add_tags(tags=tag, torrent_hashes=thash)
-                    except Exception:
-                        pass
-                return
-            qbc.torrents_rename(torrent_hash=thash, new_torrent_name=new_name)
-            if not stop_event.is_set() and self._rename_skip_tagged and tag:
-                try:
-                    qbc.torrents_add_tags(tags=tag, torrent_hashes=thash)
-                except Exception:
-                    pass
-            self._rename_log(f"{label}重命名", cur_name, f"-> {new_name}")
+            self._rename_torrent(qbc, thash, info, cur_name, tag, stop_event, label=label,
+                                 media=media, meta=meta, write_cache=write_cache)
         except Exception as exc:
             self._rename_log(f"{label}重命名失败", orig_name or thash, str(exc))
 

@@ -73,19 +73,205 @@ def test_torrent_failure_preserves_files_records_and_playback(deletion):
     assert plugin._add_delete_history.call_args.args[1].startswith("删除失败")
 
 
+@pytest.mark.parametrize("selected", [[], ["selected"]])
+def test_shared_file_blocks_unit_even_with_same_owner(deletion, selected):
+    plugin, unit, index, source, target, _, remaining = deletion
+    plugin._clean_downloader = selected
+    session = ScopedSession()
+    other = TransferHistory(src=str(target), type="电影", title="Unwatched", status=True,
+                            media_source="themoviedb", media_id="222", downloader="selected")
+    session.add(other)
+    session.commit()
+    other_id = other.id
+    session.close()
+    try:
+        chain = Mock()
+        assert not plugin._delete_unit(unit, chain, {"free_percent": 3}, index)
+        chain.remove_torrents.assert_not_called()
+        assert remaining() == 1 and source.exists() and target.exists() and plugin._pb
+    finally:
+        session = ScopedSession()
+        session.query(TransferHistory).filter(TransferHistory.id == other_id).delete()
+        session.commit()
+        session.close()
+
+
+def test_reference_lookup_failure_blocks_all_downloaders(deletion, monkeypatch):
+    plugin, unit, index, source, target, _, remaining = deletion
+    chain = Mock()
+    monkeypatch.setattr("app.db.ScopedSession", Mock(side_effect=RuntimeError("no reference data")))
+    assert not plugin._delete_unit(unit, chain, {"free_percent": 3}, index)
+    chain.remove_torrents.assert_not_called()
+    assert remaining() and source.exists() and target.exists()
+
+
+@pytest.mark.parametrize("change", ["owner", "duplicate", "offline", "reference"])
+def test_preview_does_not_authorize_later_deletion(deletion, change, monkeypatch):
+    """预览后任务变更、读取失败或出现新引用时，首次删种前就要保留整个单元。"""
+    plugin, unit, index, source, target, storage, remaining = deletion
+    original = index["by_hash"]["main"]
+    live = [original]
+    chain = Mock()
+    plugin._get_chain = lambda: chain
+    plugin._sync_pb_from_data = Mock()
+    plugin._get_space_info = lambda: {"free_percent": 3}
+    plugin._list_raw_torrents = Mock(side_effect=lambda *args, **kwargs: list(live))
+    preview = plugin._dry_run_preview()
+    assert preview["total"] == 1 and preview["items"][0]["torrents"] == 1
+    chain.remove_torrents.assert_not_called()
+    other_id = None
+    if change == "reference":
+        session = ScopedSession()
+        other = TransferHistory(src=str(target), status=False, downloader="selected")
+        session.add(other)
+        session.commit()
+        other_id = other.id
+        session.close()
+    elif change == "offline":
+        plugin._list_raw_torrents.side_effect = None
+        plugin._list_raw_torrents.return_value = None
+        monkeypatch.setattr(plugin_module, "DownloaderHelper", lambda: SimpleNamespace(
+            get_services=lambda **kwargs: {"selected": object()}))
+        chain.list_torrents.return_value = None
+    else:
+        if change == "owner":
+            live.clear()
+        live.append(plugin_module.RawTorrent("main", "Movie.mkv", 6, downloader="other"))
+    try:
+        plugin._clean_resources({"free_percent": 3})
+        chain.remove_torrents.assert_not_called()
+        storage.delete_file.assert_not_called()
+        assert source.exists() and target.exists() and remaining() == 1 and plugin._pb
+        if change != "reference":
+            assert plugin._list_raw_torrents.call_count == 2
+    finally:
+        if other_id is not None:
+            session = ScopedSession()
+            session.query(TransferHistory).filter(TransferHistory.id == other_id).delete()
+            session.commit()
+            session.close()
+
+
+@pytest.mark.parametrize("variant", ["main", "cross", "owner_mismatch", "path_only", "late_conflict", "records"])
+def test_conflicting_torrent_owners_preserve_entire_unit(deletion, variant):
+    plugin, unit, index, source, target, _, remaining = deletion
+    torrents = [index["by_hash"]["main"]]
+    if variant == "cross":
+        torrents.append(plugin_module.RawTorrent("cross", source.name, 6, downloader="selected"))
+    if variant == "owner_mismatch":
+        torrents.clear()
+    if variant == "path_only":
+        unit["hash"] = unit["records"][0]["download_hash"] = ""
+    if variant == "late_conflict":
+        unit["records"].append({"download_hash": "late", "downloader": "selected"})
+        torrents.append(plugin_module.RawTorrent("late", "Late.mkv", 10, downloader="selected"))
+    if variant == "records":
+        unit["records"].append({"download_hash": "main", "downloader": "other"})
+    else:
+        conflict = {"cross": "cross", "late_conflict": "late"}.get(variant, "main")
+        torrents.append(plugin_module.RawTorrent(conflict, "Other.mkv", 9,
+                                                "D:/other", "D:/other/Other.mkv", "other"))
+    plugin._all_torrents_cache = list(torrents)
+    chain = Mock()
+    index = plugin._build_torrent_index(torrents)
+    result = plugin._delete_unit(unit, chain, {"free_percent": 3}, index)
+    chain.remove_torrents.assert_not_called()
+    assert not result
+    assert plugin._all_torrents_cache == torrents
+    assert remaining() == 1 and source.exists() and target.exists() and plugin._pb
+
+
+def test_fresh_all_downloader_snapshot_fails_if_one_service_is_unavailable(deletion, monkeypatch):
+    plugin, _, _, _, _, _, _ = deletion
+    plugin._clean_downloader = []
+    instances = {name: Mock() for name in ("online", "offline")}
+    for name, instance in instances.items():
+        instance.is_inactive.return_value = False
+        instance.get_torrents.return_value = ([], name == "offline")
+    services = {name: SimpleNamespace(instance=instance, type="qbittorrent") for name, instance in instances.items()}
+    monkeypatch.setattr(plugin_module, "DownloaderHelper", lambda: SimpleNamespace(
+        get_services=lambda **kwargs: services, get_configs=lambda: dict(services)))
+    chain = Mock()
+    chain.list_torrents.return_value = []
+    with pytest.raises(plugin_module.DeletionPlanError):
+        plugin._fresh_torrent_index(chain, [])
+    for instance in instances.values():
+        instance.get_torrents.assert_called_once_with()
+    chain.list_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("is_tv", [False, True])
+def test_success_keeps_same_id_other_media_playback(deletion, is_tv):
+    plugin, unit, index, _, _, _, _ = deletion
+    movie = {"k": "311842:M", "p": 100}
+    shows = [{"k": "311842:S01E06", "p": 46}, {"k": "311842:S02E10", "p": 100}]
+    plugin._pb = [movie, *shows]
+    if is_tv:
+        unit["is_tv"] = True
+        unit["records"][0].update(type="电视剧", seasons="S02", episodes="E10")
+    assert plugin._delete_unit(unit, Mock(), {"free_percent": 3}, index)
+    assert plugin._pb == ([movie] if is_tv else shows)
+    plugin.save_data.assert_called_once_with("pb", plugin._pb)
+
+
+@pytest.mark.parametrize("by_target", [True, False])
+@pytest.mark.parametrize("unavailable", [None, {"free_percent": float("nan")}, {"free_percent": -1}])
+def test_space_refresh_failure_stops_before_next_delete(by_target, unavailable):
+    plugin = _plugin()
+    plugin._delete_count = 3
+    plugin._delete_by_target = by_target
+    plugin._sync_pb_from_data = Mock()
+    plugin._get_chain = Mock()
+    plugin._get_cached_torrents = lambda chain: []
+    plugin._collect_delete_units = lambda **kwargs: [{"display": str(i)} for i in range(3)]
+    plugin._get_cached_space_info = Mock(side_effect=[{"free_percent": 3}, unavailable, None])
+    plugin._delete_unit = Mock(return_value=True)
+    plugin._clean_resources({"free_percent": 3})
+    assert plugin._delete_unit.call_count == 1
+
+
+@pytest.mark.parametrize("reading", [float("nan"), -1, 101])
+def test_invalid_first_space_reading_never_starts_cleanup(reading):
+    plugin = _plugin()
+    plugin._get_cached_space_info = lambda: {"free_percent": reading}
+    plugin._clean_resources = Mock()
+    plugin._check_and_clean()
+    plugin._clean_resources.assert_not_called()
+
+
+def test_dry_run_does_not_persist_orphan_cleanup():
+    plugin = _plugin()
+    plugin._dry_run = True
+    plugin.get_data = lambda key: [{"k": "987654:M", "p": 100}]
+    plugin.save_data = Mock()
+    plugin._get_chain = Mock()
+    plugin._clean_resources({"free_percent": 3})
+    plugin.save_data.assert_not_called()
+    assert plugin._pb == [{"k": "987654:M", "p": 100}]
+
+
 def test_file_failure_keeps_history_until_successful_retry(deletion, monkeypatch):
     """第一轮部分文件失败时保留整单元，第二轮缺失文件视为已完成并重试剩余文件。"""
-    plugin, unit, index, source, target, _, remaining = deletion
-    chain = SimpleNamespace(remove_torrents=lambda **kwargs: True)
+    plugin, _, index, source, target, _, remaining = deletion
+    store = {"pb": deepcopy(plugin._pb)}
+    live = [index["by_hash"]["main"]]
+    chain = Mock()
+    chain.remove_torrents.side_effect = lambda **kwargs: bool(live.pop())
+    plugin._get_chain = lambda: chain
+    plugin._get_space_info = lambda: {"free_gb": 1, "free_percent": 5}
+    plugin._list_raw_torrents = lambda *_: list(live)
+    plugin.get_data = lambda key: deepcopy(store.get(key))
+    plugin.save_data = lambda key, value: store.__setitem__(key, deepcopy(value))
     original = plugin._safe_delete_path
     monkeypatch.setattr(plugin, "_safe_delete_path", lambda path: False if path == target else original(path))
-    result = plugin._delete_unit(unit, chain, {"free_gb": 1, "free_percent": 5}, index)
-    assert result is False
+    plugin._check_and_clean()
+    assert not live and store["cleanup_receipts"]
     assert not source.exists() and target.exists()
     assert remaining() == 1 and plugin._pb
     monkeypatch.setattr(plugin, "_safe_delete_path", original)
-    result = plugin._delete_unit(unit, chain, {"free_gb": 1, "free_percent": 5}, index)
-    assert result is True
+    plugin._check_and_clean()
+    chain.remove_torrents.assert_called_once_with(hashs="main", delete_file=False, downloader="selected")
+    assert not store["cleanup_receipts"] and not store["pb"]
     assert not target.exists() and remaining() == 0 and not plugin._pb
 
 
@@ -93,7 +279,7 @@ def test_remote_file_failure_does_not_remove_records(deletion):
     """远端存储返回 False 属于失败，不能把用户记录当成删除成功。"""
     plugin, unit, index, _, _, storage, remaining = deletion
     remote = {"storage": "remote", "path": "/library/Fixture/Movie.mkv", "type": "file", "name": "Movie.mkv"}
-    unit["records"][0]["dest_fileitem"] = remote
+    _persist_remote_destination(unit, remote)
     storage.delete_file.return_value = False
     storage.delete_media_file.return_value = False
     storage.get_file_item_strict.return_value = plugin_module.schemas.FileItem(**remote)
@@ -106,8 +292,8 @@ def test_remote_file_failure_does_not_remove_records(deletion):
 def test_remote_lookup_error_is_not_treated_as_already_deleted(deletion):
     """查询网盘失败不能冒充文件不存在并清除整理记录。"""
     plugin, unit, index, _, _, storage, remaining = deletion
-    unit["records"][0]["dest_fileitem"] = {
-        "storage": "remote", "path": "/library/Fixture/Movie.mkv", "type": "file"}
+    _persist_remote_destination(unit, {
+        "storage": "remote", "path": "/library/Fixture/Movie.mkv", "type": "file"})
     storage.get_file_item_strict.side_effect = OSError("offline")
     result = plugin._delete_unit(unit, SimpleNamespace(remove_torrents=lambda **kwargs: True),
                                  {"free_gb": 1, "free_percent": 5}, index)
@@ -117,8 +303,8 @@ def test_remote_lookup_error_is_not_treated_as_already_deleted(deletion):
 def test_already_missing_remote_file_allows_retry_to_finish(deletion):
     """严格确认远端文件已不存在时，重试可完成而不重复删除。"""
     plugin, unit, index, _, _, storage, remaining = deletion
-    unit["records"][0]["dest_fileitem"] = {
-        "storage": "remote", "path": "/library/Fixture/Movie.mkv", "type": "file"}
+    _persist_remote_destination(unit, {
+        "storage": "remote", "path": "/library/Fixture/Movie.mkv", "type": "file"})
     storage.get_file_item_strict.return_value = None
     result = plugin._delete_unit(unit, SimpleNamespace(remove_torrents=lambda **kwargs: True),
                                  {"free_gb": 1, "free_percent": 5}, index)
@@ -130,7 +316,7 @@ def test_remote_directory_is_not_removed_as_a_regular_file(deletion):
     """非蓝光目录不能沿远端文件路径递归删除，须保留记录。"""
     plugin, unit, index, _, _, storage, remaining = deletion
     remote = {"storage": "remote", "path": "/library/Fixture", "type": "dir"}
-    unit["records"][0]["dest_fileitem"] = remote
+    _persist_remote_destination(unit, remote)
     storage.get_file_item_strict.return_value = plugin_module.schemas.FileItem(**remote)
     storage.is_bluray_folder.return_value = False
     storage.delete_file.return_value = True
@@ -138,6 +324,23 @@ def test_remote_directory_is_not_removed_as_a_regular_file(deletion):
                                  {"free_gb": 1, "free_percent": 5}, index)
     assert result is False and remaining() == 1 and plugin._pb
     storage.delete_file.assert_not_called()
+
+
+def _persist_remote_destination(unit, remote):
+    """同步隔离测试库与删除快照，满足真实数据的引用预检契约。"""
+    record = unit["records"][0]
+    session = ScopedSession()
+    try:
+        row = session.query(TransferHistory).filter(TransferHistory.id == record["id"]).first()
+        row.dest = remote["path"]
+        row.dest_storage = "remote"
+        row.dest_fileitem = remote
+        session.commit()
+    finally:
+        session.close()
+    record["dest"] = remote["path"]
+    record["dest_storage"] = "remote"
+    record["dest_fileitem"] = remote
 
 
 def test_other_version_outside_scope_keeps_playback_progress(deletion):

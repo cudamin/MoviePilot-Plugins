@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from app.plugins import spacecleaner as plugin_module
 
-from .test_plugin import _FakeSession, _plugin, _record
+from .test_plugin import _FakeSession, _plugin, _record, _webhook_plugin
 
 
 @pytest.fixture
@@ -76,6 +77,138 @@ def test_collect_units_keeps_only_selected_records(cleanup_plugin, monkeypatch):
     assert [[record["id"] for record in unit["records"]] for unit in units] == [[1]]
 
 
+@pytest.mark.parametrize("movie", [True, False])
+def test_disabled_versions_skips_ambiguous_playback(cleanup_plugin, monkeypatch, movie):
+    """缓存没有版本信息，预览、实际清理均不能猜测看完的是哪个版本。"""
+    plugin = cleanup_plugin
+    records = [_owned_record(1), _owned_record(2)]
+    for row, quality in zip(records, ("1080p", "2160p")):
+        row.src = f"D:/downloads/{quality}.mkv"
+        row.dest = f"D:/library/{quality}.mkv"
+        if movie:
+            row.type, row.seasons, row.episodes = "电影", "", ""
+    if not movie:
+        records[0].episodes = "E01-E13"
+    monkeypatch.setattr("app.db.ScopedSession", lambda: _FakeSession(records))
+    plugin._get_playback_pb = lambda: [{"k": "123:M" if movie else "123:S01E13", "p": 100}]
+    plugin._get_space_info = plugin._get_cached_space_info = lambda: {"free_percent": 3}
+    plugin._get_chain = lambda: None
+    plugin._get_cached_torrents = lambda chain: [
+        _torrent(row.download_hash, name=Path(row.src).name, path=row.src) for row in records]
+    assert plugin._dry_run_preview()["items"][0]["records"] == 2
+    plugin._delete_other_versions = False
+    assert plugin._dry_run_preview()["total"] == 0
+    # 本轮已经快照了关闭状态，收集前配置再改变也不能扩大范围。
+    plugin._sync_pb_from_data = lambda: setattr(plugin, "_delete_other_versions", True)
+    plugin._delete_unit = Mock(return_value=True)
+    plugin._clean_resources({"free_percent": 3})
+    plugin._delete_unit.assert_not_called()
+
+
+def test_ambiguous_season_does_not_block_other_watched_seasons(cleanup_plugin, monkeypatch):
+    plugin = cleanup_plugin
+    plugin._delete_other_versions = False
+    rows = [_record(1, 1), _record(2, 1), _record(3, 2, "01"), _record(4, 2, "02")]
+    rows[1].src = "D:/other/S01E13.mkv"
+    for row in rows:
+        row.downloader = "download"
+    monkeypatch.setattr("app.db.ScopedSession", lambda: _FakeSession(rows))
+    plugin._get_playback_pb = lambda: [{"k": "123:S01E13", "p": 100}, {"k": "123:S02E02", "p": 100}]
+    units = plugin._collect_delete_units()
+    assert [(u["season"], [r["id"] for r in u["records"]]) for u in units] == [(2, [3, 4])]
+
+
+@pytest.mark.parametrize("blocked", ["shared", "duplicate_hash", "unknown_owner"])
+def test_preview_counts_only_safe_units_before_applying_limit(cleanup_plugin, monkeypatch, blocked):
+    plugin = cleanup_plugin
+    plugin._delete_other_versions = False
+    rows = [_owned_record(i) for i in range(1, 4)]
+    for row in rows:
+        row.media_id, row.title, row.type = str(row.id), f"Movie {row.id}", "电影"
+        row.src, row.dest = f"D:/src/{row.id}.mkv", f"D:/dest/{row.id}.mkv"
+    torrents = [_torrent("hash-1")]
+    if blocked == "shared":
+        rows[2].src_fileitem = {"storage": "local", "path": rows[0].dest}
+    elif blocked == "duplicate_hash":
+        torrents = [_torrent("hash-1"), _torrent("hash-1", "other")]
+    else:
+        torrents = [_torrent("hash-1", "")]
+    torrents.append(_torrent("hash-2", name="Safe", path=rows[1].src))
+    monkeypatch.setattr("app.db.ScopedSession", lambda: _FakeSession(rows))
+    plugin._get_playback_pb = lambda: [{"k": f"{i}:M", "p": 100, "t": str(i)} for i in (1, 2)]
+    plugin._get_space_info = lambda: {"free_percent": 3}
+    plugin._get_chain = lambda: None
+    plugin._get_cached_torrents = lambda chain: torrents
+    preview = plugin._dry_run_preview(limit=1)
+    assert preview["total"] == 1
+    assert [item["title"] for item in preview["items"]] == ["Movie 2"]
+
+
+@pytest.mark.parametrize("season, episode", [("0", "1"), ("1", "0"), ("unknown", "2"), ("1", "?")])
+def test_invalid_episode_never_marks_movie_watched(season, episode):
+    plugin = _webhook_plugin()
+    plugin._pb = [{"k": "7002:M", "p": 20}]
+    plugin.save_data = Mock()
+    plugin.on_webhook(SimpleNamespace(event_data=plugin_module.schemas.WebhookEventInfo(
+        event="PlaybackStopped", media_type="Episode", item_name="Special", percentage=95,
+        media_source=plugin_module.MediaSource.TMDB, media_id="7002", season_id=season, episode_id=episode,
+    )))
+    assert plugin._pb == [{"k": "7002:M", "p": 20}]
+    plugin.save_data.assert_not_called()
+
+
+def test_legacy_playback_scope_survives_webhook_and_page_display():
+    plugin = _webhook_plugin()
+    plugin._pb = [{"k": key, "p": 20} for key in ("123:S1E9", "123:S02E01", "123:S00E01", "123:S01E02extra")]
+    plugin.get_data = lambda key: plugin._pb
+    assert plugin._page_pb_items()[0]["se"] == "S01E09"
+    plugin._get_playback_pb()
+
+    def send(kind, episode):
+        plugin.on_webhook(SimpleNamespace(event_data=plugin_module.schemas.WebhookEventInfo(
+            event="PlaybackStopped", media_type=kind, item_name="Fixture", percentage=98,
+            media_source=plugin_module.MediaSource.TMDB, media_id="123", season_id="1", episode_id=str(episode),
+        )))
+
+    send("Movie", 1)
+    send("Episode", 8)
+    send("Episode", 9)
+    assert plugin._pb[0] == {"k": "123:S1E9", "p": 98, "t": plugin._pb[0]["t"]}
+    send("Episode", 10)
+    assert [row["k"] for row in plugin._get_playback_pb()] == [
+        "123:S02E01", "123:S00E01", "123:S01E02extra", "123:M", "123:S01E10"]
+    plugin._delete_pb_by_tmdbid(123, 1, is_tv=True)
+    assert [row["k"] for row in plugin._pb] == ["123:S02E01", "123:S00E01", "123:S01E02extra", "123:M"]
+
+
+def test_unrecognized_playback_identity_keeps_legacy_episode_display_fields():
+    plugin = _webhook_plugin()
+    plugin.get_data = lambda key: [{"k": "opaque", "s": 1, "e": 2, "p": 50}]
+    row = plugin._page_pb_items()[0]
+    assert row["se"] == "S01E02" and not row["is_movie"] and row["tmdb_id"] == ""
+
+
+def test_priority_and_watched_scope_do_not_cross_media_kind(cleanup_plugin, monkeypatch):
+    movie, tv = _owned_record(1), _owned_record(2)
+    movie.type, movie.seasons, movie.episodes = "电影", "", ""
+    monkeypatch.setattr("app.db.ScopedSession", lambda: _FakeSession([movie, tv]))
+    cleanup_plugin._get_playback_pb = lambda: [
+        {"k": "123:M", "p": 95, "t": "1"},
+        {"k": "123:S1E13", "p": 20, "t": "2"},
+        {"k": "123:S01E13", "p": 95, "t": "3", "prio": True},
+    ]
+    units = cleanup_plugin._collect_delete_units(log_skipped=False)
+    assert [(unit["is_tv"], unit["prio"]) for unit in units] == [(True, True), (False, False)]
+
+
+def test_playback_alias_merge_keeps_highest_progress_and_priority():
+    plugin = _webhook_plugin()
+    first = {"k": "123:S1E13", "p": 20, "t": "2026-01-01", "prio": False}
+    second = {"k": "123:S01E13", "p": 95, "t": "2026-01-02", "prio": True}
+    assert plugin._latest_episode_records([first, second]) == [second]
+    assert plugin._latest_episode_records([second, first]) == [second]
+
+
 def test_other_versions_preserves_unselected_and_unknown_records(cleanup_plugin, monkeypatch):
     """其它版本查询必须遵循同样的下载器范围。"""
     plugin = cleanup_plugin
@@ -86,6 +219,40 @@ def test_other_versions_preserves_unselected_and_unknown_records(cleanup_plugin,
         {"id": 1, "tmdbid": 123, "type": "电视剧", "seasons": "S01", "episodes": "E13"},
     ])
     assert [record["id"] for record in versions] == [2]
+
+
+def test_orphan_pruning_keeps_opaque_keys_and_unresolved_seasons(cleanup_plugin, monkeypatch):
+    plugin = cleanup_plugin
+    movie, unknown, season, ambiguous = [_owned_record(i) for i in range(4)]
+    movie.type, movie.media_id = "电影", "777"
+    unknown.seasons, unknown.media_id = "?", "888"
+    ambiguous.seasons = "?"
+    session = _FakeSession([movie, unknown, season, ambiguous])
+    session.close = Mock()
+    monkeypatch.setattr("app.db.ScopedSession", lambda: session)
+    keep = ["opaque", "777:M", "888:S02E01", "123:S1E2"]
+    drop = ["777:S01E13", "888:M", "123:S02E02", "999:M"]
+    plugin._pb = [{"k": k} for k in keep + drop]
+    plugin._pb_cache = list(plugin._pb)
+    plugin.save_data = Mock()
+    assert plugin._prune_orphan_pb() == len(drop)
+    assert plugin._pb == [{"k": k} for k in keep]
+    assert plugin._pb_cache is None
+    plugin.save_data.assert_called_once_with("pb", plugin._pb)
+    session.close.assert_called_once_with()
+
+
+def test_orphan_pruning_preserves_data_on_query_failure(cleanup_plugin, monkeypatch):
+    plugin = cleanup_plugin
+    session = Mock()
+    session.query.side_effect = RuntimeError("offline")
+    monkeypatch.setattr("app.db.ScopedSession", lambda: session)
+    plugin._pb = [{"k": "123:M"}]
+    plugin.save_data = Mock()
+    assert plugin._prune_orphan_pb() == 0
+    assert plugin._pb == [{"k": "123:M"}]
+    plugin.save_data.assert_not_called()
+    session.close.assert_called_once_with()
 
 
 def test_record_hashes_preserves_unselected_record(cleanup_plugin):
@@ -208,6 +375,23 @@ def test_shared_destination_is_protected_by_unselected_reference(cleanup_plugin,
     ]) == {("local", str(Path(r"C:\Media\Watched.mkv")).lower())}
 
 
+@pytest.mark.parametrize(("candidate", "owner", "protected"), [
+    ("u115", "first", True), ("first", "u115", True), ("second", "u115", False),
+])
+def test_storage_references_share_only_the_resolved_account(cleanup_plugin, monkeypatch, candidate, owner, protected):
+    """使用宿主快照解析类型别名，其他账号的同名路径仍独立。"""
+    from app.application.storage import StorageSnapshot
+    from app.sdk.services import StorageHelper
+
+    snapshot = StorageSnapshot([SimpleNamespace(type="u115", id=name) for name in ("first", "second")])
+    monkeypatch.setattr(StorageHelper, "get_storage_references", lambda: snapshot.references)
+    other = _owned_record(2, "seed-only")
+    other.src_fileitem = {"storage": owner, "path": "/media/Movie.mkv"}
+    monkeypatch.setattr("app.db.ScopedSession", lambda: _FakeSession([other]))
+    record = {"id": 1, "dest": "/media/Movie.mkv", "dest_storage": candidate}
+    assert bool(cleanup_plugin._protected_source_paths([record])) is protected
+
+
 def test_remote_paths_remain_case_sensitive(cleanup_plugin, monkeypatch):
     """远端存储路径大小写不同，不得因 Windows 本机规范化误认共享文件。"""
     other = _owned_record(2, "seed-only")
@@ -240,6 +424,43 @@ def test_explicit_empty_snapshot_scans_all_downloaders(cleanup_plugin):
         chain, "main", "Watched", index, failures=failures, downloaders=[],
     ) == 1
     assert chain.calls[0]["downloader"] == "seed-only"
+
+
+def test_download_hash_is_case_insensitive_but_delete_preserves_service_spelling(cleanup_plugin):
+    """整理哈希忽略大小写去重，删除请求须使用下载器实际返回值。"""
+    actual_hash = "Ab" * 20
+    upper_hash = actual_hash.upper()
+    index = cleanup_plugin._build_torrent_index([
+        SimpleNamespace(hash=actual_hash, downloader="download", name="Watched", size=100,
+                        content_path=r"C:\Downloads\Watched.mkv"),
+    ])
+    record_hashes = cleanup_plugin._collect_record_torrent_hashes([
+        {"download_hash": upper_hash, "downloader": "download", "src": ""},
+        {"download_hash": actual_hash.lower(), "downloader": "download", "src": ""},
+    ], index)
+    assert [(h.casefold(), flag) for h, flag in record_hashes] == [(actual_hash.casefold(), False)]
+    chain = _Downloader()
+    assert cleanup_plugin._delete_downloader_torrents(
+        chain, upper_hash, "Watched", index, delete_file=False,
+    ) == 1
+    assert chain.calls == [{"hashs": actual_hash, "delete_file": False, "downloader": "download"}]
+
+
+def test_hash_case_collision_across_downloaders_is_ambiguous(cleanup_plugin):
+    """两个下载器的相同哈希仅有大小写差别，也必须阻止全部删除。"""
+    lower = "ab" * 20
+    index = cleanup_plugin._build_torrent_index([
+        SimpleNamespace(hash=lower, downloader="download", name="Watched", size=100,
+                        content_path=r"C:\Downloads\Watched.mkv"),
+        SimpleNamespace(hash=lower.upper(), downloader="seed-only", name="Another name", size=102,
+                        content_path=r"C:\Seed\Watched.mkv"),
+    ])
+    chain = _Downloader()
+    failures = []
+    assert cleanup_plugin._delete_downloader_torrents(
+        chain, lower, "Watched", index, failures=failures,
+    ) == 0
+    assert chain.calls == [] and failures
 
 
 def test_candidate_snapshot_preserves_remote_storage(cleanup_plugin, monkeypatch):
