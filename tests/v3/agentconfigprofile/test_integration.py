@@ -351,3 +351,30 @@ def test_keyless_template_circuit_tracks_current_effective_key(plugin):
 
     assert after is not before
     assert after.get_stats().total_requests == 0
+
+
+def test_current_probe_failures_restart_when_the_endpoint_changes(plugin, monkeypatch):
+    p, _store, settings = plugin
+    p._fail_threshold = 2
+    p._auto_failover = True
+    p._do_failover = Mock(return_value="switched")
+    monkeypatch.setattr(p, "_probe", Mock(return_value=(False, "unavailable", 1)))
+
+    p.health_check_job()
+    assert p._runtime["fail_count"] == 1
+    assert not p._do_failover.called
+
+    settings.LLM_MODEL = "model-b"
+    settings.LLM_BASE_URL = "https://b.example/v1"
+    settings.LLM_API_KEY = "sk-b"
+    p.health_check_job()
+
+    assert p._runtime["fail_count"] == 1
+    assert p._runtime["fail_endpoint"] == p._fingerprint(p._current_llm_config())
+    assert not p._do_failover.called
+
+    p._circuit_for(p._current_llm_config()).update_config(CircuitBreakerConfig(failure_threshold=10))
+    p.health_check_job()
+
+    assert p._runtime["fail_count"] == 2
+    p._do_failover.assert_called_once()

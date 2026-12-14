@@ -1,194 +1,182 @@
-"""
-MP Switch 配置页：基础、自动切换、模型发现和全局参数。
+"""MP Switch 设置页及两种宿主渲染器共用的节点与只读模式状态。"""
 
-界面声明已有配置字段，只读展示模式状态；模式操作在数据详情页执行。
-"""
-
-from __future__ import annotations
-
-from typing import Any
-
+from .modes import MODE_NAMES
 from .presets import get_user_agent_presets
 
-# 文本和链接在窄窗口中允许断行，避免长仓库地址撑宽配置面板。
-_WRAP_STYLE = "min-width: 0; overflow-wrap: anywhere;"
+WRAP = "min-width: 0; overflow-wrap: anywhere;"
+_CAPTION = "text-caption text-medium-emphasis"
+_FORM_STYLE = """
+.mp-switch-form { --line: rgba(var(--v-theme-on-surface),.13); --muted: rgba(var(--v-theme-on-surface),.68);
+  min-width: 0; container: ms-settings / inline-size; }
+.mp-switch-form .ms-context { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px;
+  padding: 12px 16px; background: rgba(var(--v-theme-primary),.07); border-radius: 12px; margin-bottom: 16px; }
+.mp-switch-form .ms-context strong { font-weight: 600; font-size: 14px; color: rgb(var(--v-theme-primary)); }
+.mp-switch-form .ms-tabs { border: 1px solid var(--line); border-radius: 12px; padding: 4px;
+  background-color: rgba(var(--v-theme-on-surface),.035); height: auto; }
+.mp-switch-form .ms-tabs .v-tab.v-btn { min-width: 0; flex: 1 1 0; padding-inline: 2px; letter-spacing: 0;
+  height: 38px; border-radius: 8px; color: var(--muted); font-weight: 550; }
+.mp-switch-form .ms-tabs .v-tab[aria-selected=true] { background-color: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-primary)); box-shadow: 0 1px 5px #19193426; }
+.mp-switch-form .ms-section { padding-block: 20px 10px; }
+.mp-switch-form .ms-section + .ms-section { border-top: 1px solid var(--line); }
+.mp-switch-form .ms-caption { color: var(--muted); font-size: 13px; line-height: 1.55; }
+.mp-switch-form .ms-section-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 16px; }
+.mp-switch-form .ms-section-head h3 { color: rgb(var(--v-theme-on-surface)); font-size: 16px; font-weight: 650; margin: 0; }
+.mp-switch-form .ms-section > .v-row { margin-inline: -7px; }
+.mp-switch-form .ms-section .ms-field { padding: 5px 7px 12px; }
+.mp-switch-form .ms-section .v-switch { background: rgba(var(--v-theme-on-surface),.035); border-radius: 12px;
+  padding: 10px 14px; min-height: 100%; }
+.mp-switch-form .ms-section .v-switch .v-label { opacity: 1; font-size: 14px; font-weight: 550; }
+.mp-switch-form .v-field { border-radius: 10px; }
+.mp-switch-form .v-input__details { opacity: 1; color: var(--muted); padding-inline: 1px; }
+.mp-switch-form .v-messages { line-height: 1.5; font-size: 12px; opacity: 1; }
+.mp-switch-form .ms-credits { margin-top: 12px; font-size: 11px; color: var(--muted); }
+.mp-switch-form .ms-credits summary { cursor: pointer; width: fit-content; }
+@container ms-settings (max-width: 600px) {
+  .mp-switch-form .ms-context { margin-bottom: 12px; padding: 10px 12px; }
+  .mp-switch-form .ms-context strong { font-size: 13px; }
+  .mp-switch-form .ms-section { padding-block: 15px 8px; }
+  .mp-switch-form .ms-section-head { margin-bottom: 10px; display: grid; }
+  .mp-switch-form .ms-tabs .v-tab.v-btn { font-size: clamp(11px,3.65cqi,14px); }
+  .mp-switch-form .ms-section .ms-field { padding-bottom: 6px; }
+  .mp-switch-form .ms-section .v-switch { padding: 8px 12px; }
+}
+"""
 
 
-def _text(text: str, classes: str = "text-body-2 text-medium-emphasis") -> dict:
-    return {"component": "div", "props": {"class": classes, "style": _WRAP_STYLE}, "text": text}
+def node(component: str, text="", *, classes="", children=None, **props) -> dict:
+    """动态文字只放进文本插槽，避免被宿主当作 HTML。"""
+    if classes:
+        props["class"] = classes
+    result = {"component": component, "props": props}
+    if text != "":
+        result["text"] = str(text)
+    if children is not None:
+        result["content"] = children
+    return result
 
 
-def _row(*controls: dict) -> dict:
-    return {"component": "VRow", "props": {"dense": True}, "content": list(controls)}
+def group(classes, *children, tag="div", **props):
+    return node(tag, classes=classes, children=list(children), **props)
 
 
-def _control(model: str, label: str, *, component: str = "VTextField", md: int = 6,
-             hint: str = "", **props: Any) -> dict:
-    """
-    构造带固定提示的响应式配置项，模型键保持宿主原有保存约定。
-    """
-    control_props = {"model": model, "label": label, "color": "primary", "style": _WRAP_STYLE}
-    if component == "VSwitch":
-        control_props.update({"density": "compact", "inset": True})
-    else:
-        control_props.update({"variant": "outlined", "density": "comfortable"})
-    if hint:
-        control_props.update({"hint": hint, "persistent-hint": True})
-    control_props.update(props)
-    return {"component": "VCol", "props": {"cols": 12, "md": md, "class": "pb-3", "style": _WRAP_STYLE},
-            "content": [{"component": component, "props": control_props}]}
-
-
-def _switch(model: str, label: str, hint: str, md: int = 4) -> dict:
-    return _control(model, label, component="VSwitch", md=md, hint=hint)
-
-
-def _select(model: str, label: str, items: list[dict], *, md: int = 6, hint: str = "", **props: Any) -> dict:
-    return _control(model, label, component="VSelect", md=md, hint=hint, items=items, **props)
-
-
-def _options(values) -> list[dict]:
-    return [{"title": title, "value": value} for value, title in values]
-
-
-def _section(title: str, description: str, *rows: dict) -> dict:
-    """
-    用窄标题栏和宽输入栏区分职责，在移动端依次堆叠。
-    """
-    return {"component": "VRow", "props": {"class": "py-4 ma-0"}, "content": [
-        {"component": "VCol", "props": {"cols": 12, "md": 3, "class": "px-0 pe-md-5", "style": _WRAP_STYLE},
-         "content": [_text(title, "text-subtitle-1 font-weight-medium mb-1"), _text(description, "text-caption text-medium-emphasis")]},
-        {"component": "VCol", "props": {"cols": 12, "md": 9, "class": "px-0", "style": _WRAP_STYLE},
-         "content": list(rows)},
-    ]}
-
-
-def _panel(*sections: dict) -> dict:
-    content = []
-    for section in sections:
-        if content:
-            content.append({"component": "VDivider"})
-        content.append(section)
-    return {"component": "div", "props": {"style": _WRAP_STYLE}, "content": content}
-
-
-def _mode_summary(plugin) -> dict:
-    """模式只读展示，普通表单保存不会携带可修改的生效模式字段。"""
-    names = {"direct": "直连", "route": "路由", "stack": "聚合"}
+def read_modes(plugin) -> dict:
+    """兼容尚未初始化的实例，未知页签回退到生效模式。"""
     reader = getattr(plugin, "_mode_status", None)
-    available = bool(getattr(plugin, "_lock", None) is not None and callable(reader))
+    available = getattr(plugin, "_lock", None) is not None and callable(reader)
     status = (reader() or {}) if available else {}
-    active = status.get("active", "direct")
-    view = status.get("view", active)
-    active = active if active in names else "direct"
-    view = view if view in names else active
-    children = [_text(f"当前生效：{names[active]} · 正在查看：{names[view]}",
-                      "text-body-2 font-weight-medium"),
-                _text("在数据详情页查看和启用模式。保存这些设置不改变生效模式。",
-                      "text-caption text-medium-emphasis mt-1")]
-    return {"component": "div", "props": {"class": "mb-4", "style": _WRAP_STYLE}, "content": children}
+    active = status.get("active") if status.get("active") in MODE_NAMES else "direct"
+    view = status.get("view") if status.get("view") in MODE_NAMES else active
+    return {**status, "active": active, "view": view, "available": available}
 
 
-def build_form(plugin) -> tuple[list[dict], dict[str, Any]]:
-    """
-    返回四个标签页、只读模式状态及兼容旧版的默认配置，不改写当前配置。
+def _text(text, classes=_CAPTION):
+    return node("div", text, classes=classes, style=WRAP)
 
-    :param plugin: 提供插件名称、说明和现有选项目录的插件实例
-    :return: MoviePilot 免构建表单结构与原有配置键的默认值
-    """
+
+def _row(*fields, widths=None):
+    widths = widths or [12 // len(fields)] * len(fields)
+    columns = [group("ms-field", field, tag="VCol", cols=12, md=md, style=WRAP)
+               for md, field in zip(widths, fields, strict=True)]
+    return node("VRow", children=columns, dense=True)
+
+
+def _section(title, description, *rows):
+    heading = group("ms-section-head", node("h3", title), _text(description, "ms-caption"))
+    return group("ms-section", heading, *rows, tag="section")
+
+
+def _panel(*sections):
+    return group("ms-panel", *sections, style=WRAP)
+
+
+def build_form(plugin) -> tuple[list[dict], dict]:
+    """使用配置读取器的静态默认值，避免打开设置时读取宿主凭据或覆盖生效模式。"""
+    defaults = dict(plugin._DEFAULTS, _active_tab="basic", action="none", new_profile_name="", whitelist="",
+                    check_cron=plugin._DEFAULT_CRON, discover_providers=list(plugin._DISCOVER_PROVIDERS))
+
+    def field(model, label, hint="", *, options=None, component="VTextField", **props):
+        if isinstance(defaults[model], bool):
+            component = "VSwitch"
+            props.update(density="compact", inset=True)
+        else:
+            props.update(variant="outlined", density="comfortable")
+        if options is not None:
+            component = "VSelect"
+            props["items"] = [{"title": title, "value": value} for value, title in options]
+        elif model in plugin._MINIMUM:
+            props.update(type="number", min=plugin._MINIMUM[model])
+        if hint:
+            props.update({"hint": hint, "persistent-hint": True})
+        return node(component, model=model, label=label, color="primary", style=WRAP, **props)
+
+    actions = [("none", "不执行"), ("save", "保存当前配置"), ("discover", "发现模型并导入")]
+    intervals = [(0, "不启用"), *((h, f"{h} 小时") for h in plugin._JOB_INTERVAL_OPTIONS)]
     basic = _panel(
-        _section("运行与凭据", "启用后按配置管理智能助手的供应商。",
-                 _row(_switch("enabled", "启用 MP Switch", "运行定时检查与配置接管。"),
-                      _switch("include_credentials", "保存 API Key", "API Key 随配置以明文保存。"),
-                      _switch("notify", "切换通知", "切换完成后发送插件通知。")),
-                 _text("不保存 API Key 时，仅相同供应商与端点可复用当前密钥。跨端点配置需提供独立密钥。",
-                       "text-caption text-medium-emphasis")),
+        _section("运行与凭据", "管理智能助手的连接、密钥与通知。",
+                 _row(field("enabled", "启用 MP Switch", "运行定时检查与配置接管。"),
+                      field("include_credentials", "保存 API Key", "API Key 随配置以明文保存。"),
+                      field("notify", "切换通知", "切换完成后发送插件通知。")),
+                 _text("不保存 API Key 时，仅相同供应商与端点可复用当前密钥。跨端点配置需提供独立密钥。")),
         _section("保存时的动作", "日常切换、排序与探活在数据详情页操作。",
-                 _row(_select("action", "执行动作", [
-                     {"title": "不执行", "value": "none"},
-                     {"title": "保存当前配置", "value": "save"},
-                     {"title": "发现模型并导入", "value": "discover"},
-                 ], hint="仅在本次保存插件时执行一次。"),
-                      _control("new_profile_name", "配置名称", hint="保存当前配置时可填；同名会更新原配置。"))),
-    )
+                 _row(field("action", "执行动作", "仅在本次保存插件时执行一次。", options=actions),
+                      group("ms-profile-name", field("new_profile_name", "配置名称", "留空自动命名，同名会更新原配置。"),
+                            **{"v-show": "action === 'save'"})),
+                 node("div", "请先在“模型发现”设置端点和导入范围。", classes="ms-caption",
+                      **{"v-show": "action === 'discover'"})))
     failover = _panel(
         _section("切换策略", "仅尝试自动切换队列中的配置，按列表顺序选择。",
-                 _row(_switch("auto_failover", "自动切换", "当前配置连续失败后切换。"),
-                      _switch("takeover", "即时接管", "失效期间用健康备选接管调用。"),
-                      _switch("auto_recover", "恢复首选", "首选配置恢复后自动切回。"))),
+                 _row(field("auto_failover", "自动切换", "当前配置连续失败后切换。"),
+                      field("takeover", "即时接管", "失效期间用健康备选接管调用。"),
+                      field("auto_recover", "恢复首选", "首选配置恢复后自动切回。"))),
         _section("探活计划", "检查以最小模型请求确认配置可用。",
-                 _row(_control("check_cron", "检查周期", hint="五段 cron 表达式。", placeholder=plugin._DEFAULT_CRON),
-                      _control("fail_threshold", "连续失败阈值", hint="达到此次数后触发切换，至少 1 次。", type="number", min=1)),
-                 _row(_control("test_timeout", "请求超时", hint="单位为秒，至少 5 秒。", type="number", min=5),
-                      _control("probe_prompt", "探活提示词", hint="尽量使用简短文本，减少请求消耗。", placeholder="请只回复 OK")),
-                 _text("熔断后冷却 60 秒，再通过两次成功探测确认恢复。探活可能产生模型调用费用。",
-                       "text-caption text-medium-emphasis")),
-    )
+                 _row(field("check_cron", "检查周期", "五段 cron 表达式。", placeholder=defaults["check_cron"]),
+                      field("fail_threshold", "连续失败阈值", "达到此次数后触发切换，至少 1 次。")),
+                 _row(field("test_timeout", "请求超时", "单位为秒，至少 5 秒。"),
+                      field("probe_prompt", "探活提示词", "尽量使用简短文本，减少请求消耗。", placeholder=defaults["probe_prompt"])),
+                 _text("熔断后冷却 60 秒，再通过两次成功探测确认恢复。探活可能产生模型调用费用。")))
     discover = _panel(
         _section("连接端点", "留空时沿用当前生效配置的地址与密钥。",
-                 _row(_control("discover_base_url", "基础 URL", placeholder="https://api.example.com/v1",
-                               hint="填写完整 API 基础地址。"),
-                      _control("discover_api_key", "API Key", type="password", autocomplete="new-password",
-                               hint="更换端点时需填写该端点的密钥。"))),
+                 _row(field("discover_base_url", "基础 URL", "可粘贴带版本号的完整地址，如 /v1/chat/completions 或 /v4/models。", placeholder="https://api.example.com/v1"),
+                      field("discover_api_key", "API Key", "更换端点时需填写该端点的密钥。", type="password", autocomplete="new-password"))),
         _section("模型范围", "白名单优先；填写后仅导入名单内的模型。",
-                 _row(_control("whitelist", "模型白名单", component="VTextarea", md=7, rows=3,
-                               **{"auto-grow": True}, hint="用逗号或换行分隔；白名单不受导入上限限制。",
-                               placeholder="claude-sonnet, gpt-model, deepseek-model"),
-                      _select("discover_providers", "探测协议", _options(plugin._DISCOVER_PROVIDERS.items()),
-                              md=5, hint="选择端点支持的协议。", multiple=True, chips=True))),
+                 _row(field("whitelist", "模型白名单", "用逗号或换行分隔；白名单不受导入上限限制。",
+                            component="VTextarea", rows=3, placeholder="claude-sonnet, gpt-model, deepseek-model", **{"auto-grow": True}),
+                      field("discover_providers", "探测协议", "选择端点支持的协议。",
+                            options=plugin._DISCOVER_PROVIDERS.items(), multiple=True, chips=True), widths=(7, 5))),
         _section("发现与导入", "白名单为空时，按过滤条件和协议上限挑选模型。",
-                 _row(_control("discover_filter", "模型名过滤", hint="可填正则表达式；白名单为空时生效。",
-                               placeholder="claude|gpt|deepseek"),
-                      _control("discover_limit", "每协议上限", hint="0 表示不限；白名单不受此项限制。", type="number", min=0)),
-                 _row(_switch("discover_auto_import", "自动导入", "发现完成后生成供应商配置。", md=6),
-                      _switch("discover_smart_match", "智能匹配协议", "白名单为空时按模型名选择协议。", md=6))),
-    )
+                  _row(field("discover_filter", "模型名过滤", "白名单为空时生效。正则无效会暂停批量导入。", placeholder="claude|gpt|deepseek"),
+                      field("discover_limit", "每协议上限", "0 表示不限；白名单不受此项限制。")),
+                 _row(field("discover_auto_import", "自动导入", "发现完成后生成供应商配置。"),
+                      field("discover_smart_match", "智能匹配协议", "白名单为空时按模型名选择协议。"))))
     global_options = _panel(
         _section("统一配置", "开启并保存后，覆盖已有及后续新建配置，同时写入系统设置。",
-                 _row(_switch("apply_global", "启用全局参数", "也可在数据详情页手动应用一次。", md=12))),
+                 _row(field("apply_global", "启用全局参数", "也可在数据详情页手动应用一次。"))),
         _section("模型能力", "这些开关需与所选模型实际支持的能力一致。",
-                 _row(_select("g_thinking_level", "思考模式", _options(plugin._THINKING_LEVEL_OPTIONS), md=6),
-                      _switch("g_use_proxy", "系统代理", "模型请求使用系统代理设置。", md=6)),
-                 _row(_switch("g_image_input", "图片输入", "允许提交图片。"),
-                      _switch("g_audio_input", "音频输入", "允许提交音频。"),
-                      _switch("g_audio_output", "音频输出", "允许模型返回音频。"))),
+                 _row(field("g_thinking_level", "思考模式", options=plugin._THINKING_LEVEL_OPTIONS),
+                      field("g_use_proxy", "系统代理", "模型请求使用系统代理设置。")),
+                 _row(field("g_image_input", "图片输入", "允许提交图片。"),
+                      field("g_audio_input", "音频输入", "允许提交音频。"),
+                      field("g_audio_output", "音频输出", "允许模型返回音频。"))),
         _section("请求参数", "统一请求协议、联网方式与 User-Agent。",
-                 _row(_select("g_api_protocol", "API 协议", _options(plugin._API_PROTOCOL_OPTIONS)),
-                      _select("g_web_search_mode", "联网搜索", _options(plugin._WEB_SEARCH_MODE_OPTIONS))),
-                 _row(_control("g_user_agent", "User-Agent（预设或自定义）", component="VCombobox", md=12,
-                               hint="可选 CC Switch 预设或输入自定义值；留空使用 SDK 默认。",
-                               items=list(get_user_agent_presets()), clearable=True))),
+                 _row(field("g_api_protocol", "API 协议", options=plugin._API_PROTOCOL_OPTIONS),
+                      field("g_web_search_mode", "联网搜索", options=plugin._WEB_SEARCH_MODE_OPTIONS)),
+                 _row(field("g_user_agent", "User-Agent（预设或自定义）", "可选 CC Switch 预设或输入自定义值；留空使用 SDK 默认。",
+                            component="VCombobox", items=list(get_user_agent_presets()), clearable=True))),
         _section("智能助手", "这些参数只写入系统设置，不属于供应商配置。",
-                 _row(_select("g_job_interval", "定时唤醒", [{"title": "不启用", "value": 0}] + [
-                     {"title": f"{hours} 小时", "value": hours} for hours in plugin._JOB_INTERVAL_OPTIONS
-                 ], md=12, hint="按选定间隔唤醒智能助手。")),
-                 _row(_switch("g_retry_transfer", "整理失败接管", "整理失败时交给智能助手。", md=6),
-                      _switch("g_ai_recommend", "搜索智能推荐", "让智能助手推荐搜索结果。", md=6))),
-    )
+                 _row(field("g_job_interval", "定时唤醒", "按选定间隔唤醒智能助手。", options=intervals)),
+                 _row(field("g_retry_transfer", "整理失败接管", "整理失败时交给智能助手。"),
+                      field("g_ai_recommend", "搜索智能推荐", "让智能助手推荐搜索结果。"))))
     tabs = [("basic", "基础", basic), ("failover", "自动切换", failover),
             ("discover", "模型发现", discover), ("global", "全局参数", global_options)]
-    form = [
-        {"component": "div", "props": {"class": "mb-4", "style": _WRAP_STYLE}, "content": [
-            _text(plugin.plugin_name, "text-h6 font-weight-medium mb-1"),
-            _text(plugin.plugin_desc, "text-caption text-medium-emphasis"),
-        ]},
-        _mode_summary(plugin),
-        {"component": "VTabs", "props": {"model": "_active_tab", "color": "primary", "grow": True},
-         "content": [{"component": "VTab", "props": {"value": value}, "text": title} for value, title, _panel_data in tabs]},
-        {"component": "VDivider", "props": {"class": "mb-1"}},
-        {"component": "VWindow", "props": {"model": "_active_tab"}, "content": [
-            {"component": "VWindowItem", "props": {"value": value}, "content": [panel]} for value, _title, panel in tabs
-        ]},
-    ]
-    default_config = {
-        "_active_tab": "basic", "enabled": False, "include_credentials": True, "notify": True,
-        "auto_failover": False, "takeover": True, "auto_recover": False,
-        "check_cron": plugin._DEFAULT_CRON, "fail_threshold": 2, "test_timeout": 20, "probe_prompt": "请只回复 OK",
-        "discover_base_url": "", "discover_api_key": "", "discover_providers": list(plugin._DISCOVER_PROVIDERS),
-        "discover_filter": "", "discover_limit": 20, "discover_auto_import": True, "discover_smart_match": True,
-        "whitelist": "", "apply_global": False, "g_thinking_level": "off", "g_use_proxy": True,
-        "g_api_protocol": "auto", "g_web_search_mode": "local", "g_user_agent": "", "g_job_interval": 0,
-        "g_image_input": True, "g_audio_input": False, "g_audio_output": False,
-        "g_retry_transfer": False, "g_ai_recommend": False, "action": "none", "new_profile_name": "",
-    }
-    return form, default_config
+    modes = read_modes(plugin)
+    summary = f"当前生效：{MODE_NAMES[modes['active']]} · 正在查看：{MODE_NAMES[modes['view']]}"
+    return [group("mp-switch-form",
+        node("style", _FORM_STYLE),
+        group("ms-context", node("strong", summary),
+              _text("在数据详情页查看和启用模式。保存设置不会切换模式。")),
+        node("VTabs", classes="ms-tabs", model="_active_tab", color="primary", grow=True,
+             children=[node("VTab", title, value=value, **{"hide-slider": True}) for value, title, _ in tabs]),
+        node("VWindow", model="_active_tab", children=[node("VWindowItem", value=v, children=[panel]) for v, _, panel in tabs]),
+        group("ms-credits", node("summary", f"关于 {plugin.plugin_name}"), _text(plugin.plugin_desc), tag="details"),
+    )], defaults

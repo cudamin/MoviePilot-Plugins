@@ -134,6 +134,113 @@ def events(response):
             if line.startswith("data: ") and line != "data: [DONE]"]
 
 
+@pytest.fixture
+def gateway_clock(monkeypatch):
+    """只推进网关和内存上游的模拟时间，保留 ASGI 事件循环的真实时钟。"""
+    import agentconfigprofile.gateway as module
+
+    from .test_circuit_breaker import ManualClock
+
+    clock = ManualClock()
+
+    async def wait_for(operation, timeout):
+        start = clock.now
+        result = await operation
+        if clock.now - start > timeout:
+            clock.now = start + timeout
+            raise TimeoutError
+        return result
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock, time=clock))
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(wait_for=wait_for, CancelledError=asyncio.CancelledError))
+    return clock
+
+
+def test_slow_completion_has_its_own_budget_independent_of_probe(gateway_clock):
+    plugin = PluginPort()
+    plugin._test_timeout = 20
+
+    async def slow_reply():
+        gateway_clock.now += 23
+
+    gateway = gateway_class()(plugin, transport_factory=factory_for({"primary": MemoryLLM(wait=slow_reply)}, []))
+    response = asyncio.run(request(gateway, payload=chat_payload()))
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "complete"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_primary_timeout_leaves_time_for_backup(gateway_clock, stream):
+    plugin, calls = PluginPort([candidate(), candidate("backup")]), []
+
+    class SlowModel(MemoryLLM):
+        async def astream(self, *_args, **_kwargs):
+            gateway_clock.now += 200
+            yield AIMessageChunk(content="late")
+
+        async def ainvoke(self, *_args, **_kwargs):
+            gateway_clock.now += 200
+            return AIMessage(content="late")
+
+    models = {"primary": SlowModel(), "backup": MemoryLLM(chunks=[AIMessageChunk(content="complete")])}
+    gateway = gateway_class()(plugin, transport_factory=factory_for(models, calls))
+    response = asyncio.run(request(gateway, payload=chat_payload(stream=stream)))
+    assert response.status_code == 200
+    assert "complete" in response.text
+    assert calls == ["primary", "backup"]
+    assert plugin.records == [("primary", False, 4), ("backup", True, 4)]
+
+
+def test_continuous_stream_renews_idle_timeout_for_each_chunk(gateway_clock):
+    plugin = PluginPort()
+    plugin._test_timeout = 20
+
+    class ContinuousModel(MemoryLLM):
+        async def astream(self, *_args, **_kwargs):
+            for _ in range(21):
+                gateway_clock.now += 10
+                yield AIMessageChunk(content="token")
+
+    gateway = gateway_class()(plugin, transport_factory=factory_for({"primary": ContinuousModel()}, []))
+    response = asyncio.run(request(gateway, payload=chat_payload(stream=True)))
+    assert sum(event.get("choices", [{}])[0].get("delta", {}).get("content") == "token"
+               for event in events(response)) == 21
+    assert "upstream_stream_error" not in response.text
+    assert plugin.records == [("primary", True, 4)]
+
+
+def test_idle_stream_times_out_without_replaying_output(gateway_clock):
+    plugin, calls = PluginPort([candidate(), candidate("backup")]), []
+
+    class StalledModel(MemoryLLM):
+        async def astream(self, *_args, **_kwargs):
+            yield AIMessageChunk(content="first")
+            gateway_clock.now += 91
+            yield AIMessageChunk(content="late")
+
+    model = StalledModel()
+    gateway = gateway_class()(plugin, transport_factory=factory_for({"primary": model}, calls))
+    response = asyncio.run(request(gateway, payload=chat_payload(stream=True)))
+    assert events(response)[-1]["error"]["code"] == "upstream_stream_error"
+    assert calls == ["primary"] and model.closed
+    assert plugin.records == [("primary", False, 4)]
+
+
+def test_repeated_timeouts_respect_total_failover_budget(gateway_clock):
+    names = ["first", "second", "third", "fourth"]
+    plugin, calls = PluginPort([candidate(name) for name in names]), []
+
+    async def stalled():
+        gateway_clock.now += 200
+
+    models = {name: MemoryLLM(wait=stalled) for name in names}
+    gateway = gateway_class()(plugin, transport_factory=factory_for(models, calls))
+    response = asyncio.run(request(gateway, payload=chat_payload()))
+    assert response.status_code == 502
+    assert calls == names[:3]
+    assert gateway_clock.now == 150
+
+
 def test_models_accept_only_the_gateway_bearer_token():
     plugin = PluginPort()
     gateway = gateway_class()(plugin)

@@ -647,6 +647,9 @@ def test_market_metadata_matches_mp_switch_source():
     assert agentconfigprofile.plugin_name == metadata["name"] == "MP Switch"
     assert agentconfigprofile.plugin_desc == metadata["description"] == expected_description
     assert agentconfigprofile.plugin_version == metadata["version"]
+    latest = f"v{agentconfigprofile.plugin_version}"
+    assert next(iter(metadata["history"])) == latest
+    assert metadata["history"][latest].strip()
 
 
 def test_regressions_load_distribution_source_instead_of_installed_copy():
